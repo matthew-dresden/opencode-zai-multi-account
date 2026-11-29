@@ -27,6 +27,12 @@ needed). Each provider draws from the GLM Coding Max subscription endpoint
   usable key raises a loud plugin-attributed error (see the error contract
   below). This replaces the v1 empty-pool fail-soft passthrough and the
   `getAuth()` fallback: no silent unauthenticated requests, ever.
+- **Host allowlist gate (fail-closed)** - the `Authorization` injection only
+  happens when the request URL's host is one of the z.ai hosts the provider
+  config declares (`api.z.ai`); any other host passes through untouched: no
+  Authorization header, no mutation of the request or body. An unparseable
+  URL or a URL without a host fails closed the same way. Every skip is
+  logged loudly (`auth_skipped`, reason `host-not-allowed`) - never silent.
 - **Quota hold-and-resume** - when the subscription quota is exhausted (`429`
   on a `/coding/` subscription endpoint), the server-derived wait
   (`Retry-After` header, else the configured poll interval) is stashed per
