@@ -14,6 +14,11 @@
 //     remediation command (this REPLACES the v1 empty-pool fail-soft
 //     passthrough and the getAuth() fallback - no silent unauthenticated
 //     requests, ever)
+//   - host allowlist gate (fail-closed): the Authorization injection
+//     applies ONLY to the z.ai hosts the provider config declares
+//     (api.z.ai); any other request URL passes through untouched - no
+//     header, no mutation - and an unparseable URL or missing host fails
+//     closed the same way (logged auth_skipped, never silent)
 //   - key rotation on auth errors (401/403: disable, rotate, retry with
 //     delay 0) and rate limits (429: cooldown, rotate)
 //   - quota hold-and-resume: a 429 on a /coding/ subscription endpoint
@@ -47,6 +52,7 @@ import { discoverPoolProviders, getPool, loadPool, watchPool, disposeWatchers, p
 import { activeUsableIndex, advanceActive, cooldown, disable, earliestCoolingExpiry } from "./src/rotation.js"
 import { HoldStash, stashWaitMs, decideRetry } from "./src/holds.js"
 import { withProfileBody } from "./src/request-body.js"
+import { hostOf, isAllowedHost } from "./src/host-allowlist.js"
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -130,6 +136,24 @@ export default {
     await ctx.session.hook("http.request", async (event) => {
       const providerID = event.model?.providerID
       if (!owns(providerID)) return
+
+      // --- host allowlist gate (fail-closed): the Authorization injection
+      // --- (and the whole auth path it feeds: key resolution, holds)
+      // --- applies ONLY to the z.ai hosts the provider config declares.
+      // --- Any other host passes through untouched - no header, no
+      // --- mutation; an unparseable URL or a missing host fails closed
+      // --- the same way. The skip is logged loudly, never silently.
+      if (!isAllowedHost(event.request)) {
+        logLine({
+          event: "auth_skipped",
+          providerID,
+          reason: "host-not-allowed",
+          host: hostOf(event.request),
+          url: requestUrl(event.request),
+          sessionID: event.sessionID,
+        })
+        return
+      }
 
       // --- auth path: failures here are loud, never silent, and the
       // --- request is never issued without credentials.

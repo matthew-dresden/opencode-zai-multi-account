@@ -138,6 +138,69 @@ test("body rewrite runs through the hook: bundled profiles get the final word", 
   assert.equal(event.request.headers.get("authorization"), "Bearer brim-key-alpha-001")
 })
 
+// --- host allowlist gate (fail-closed) ---
+// The Authorization injection only applies to the z.ai hosts the provider
+// config declares (https://api.z.ai/...); every other host passes through
+// untouched, and unparseable URLs or missing hosts fail closed.
+
+test("host allowlist: a non-z.ai host passes through untouched - no Authorization, no mutation", async () => {
+  writePool("zai-max-hostgate", [{ label: "g1", type: "plan", apiKey: "gate-key-alpha-0001" }])
+  const event = reqEvent("zai-max-hostgate", "https://evil.example.com/api/coding/paas/v4/chat/completions")
+  const original = event.request
+  await hooks.get("http.request").cb(event)
+  assert.equal(event.request, original, "the request object must not be replaced")
+  assert.equal(event.request.headers.get("authorization"), null, "a foreign host must never carry the Authorization header")
+  assert.equal(
+    await event.request.clone().text(),
+    JSON.stringify({ model: "glm-5.3-flash", messages: [] }),
+    "the body must pass through unmutated",
+  )
+  const skipped = readLog().find((l) => l.event === "auth_skipped" && l.providerID === "zai-max-hostgate" && l.reason === "host-not-allowed")
+  assert.ok(skipped, "the skip must be logged loudly, never silently")
+})
+
+test("host allowlist: a lookalike subdomain is not the declared host", async () => {
+  const event = reqEvent("zai-max-hostgate", "https://api.z.ai.evil.example.com/api/coding/paas/v4/chat/completions")
+  await hooks.get("http.request").cb(event)
+  assert.equal(event.request.headers.get("authorization"), null, "suffix matches must not pass the gate")
+})
+
+test("host allowlist: the declared z.ai host still injects", async () => {
+  const coding = reqEvent("zai-max-hostgate", "https://api.z.ai/api/coding/paas/v4/chat/completions")
+  await hooks.get("http.request").cb(coding)
+  assert.equal(coding.request.headers.get("authorization"), "Bearer gate-key-alpha-0001")
+
+  const nonCoding = reqEvent("zai-max-hostgate", "https://api.z.ai/api/paas/v4/chat/completions")
+  await hooks.get("http.request").cb(nonCoding)
+  assert.equal(nonCoding.request.headers.get("authorization"), "Bearer gate-key-alpha-0001", "both api.z.ai endpoint families inject")
+})
+
+test("host allowlist: gate sits before key resolution - a foreign host never trips the pool fail-fast", async () => {
+  // zai-max-hostnokey has NO pool file: on a declared z.ai host the request
+  // would fail fast (the error contract); on a foreign host the plugin does
+  // not authenticate at all, so it must resolve untouched instead.
+  const event = reqEvent("zai-max-hostnokey", "https://evil.example.com/api/coding/paas/v4/chat/completions")
+  await hooks.get("http.request").cb(event)
+  assert.equal(event.request.headers.get("authorization"), null, "no pool is consulted for a foreign host: no header either")
+  const skipped = readLog().find((l) => l.event === "auth_skipped" && l.providerID === "zai-max-hostnokey")
+  assert.ok(skipped, "the skip must be logged loudly, never silently")
+})
+
+test("host allowlist: unparseable URL or missing host fails closed - no injection, no throw", async () => {
+  const garbage = { url: "not a url at all", headers: new Headers() }
+  const garbageEvent = { ...reqEvent("zai-max-hostgate"), request: garbage }
+  await hooks.get("http.request").cb(garbageEvent)
+  assert.equal(garbage.headers.get("authorization"), null)
+
+  const noHost = { url: "mailto:someone@example.com", headers: new Headers() }
+  const noHostEvent = { ...reqEvent("zai-max-hostgate"), request: noHost }
+  await hooks.get("http.request").cb(noHostEvent)
+  assert.equal(noHost.headers.get("authorization"), null)
+
+  const skips = readLog().filter((l) => l.event === "auth_skipped" && l.reason === "host-not-allowed")
+  assert.ok(skips.length >= 2, "both fail-closed skips must be logged loudly")
+})
+
 // --- empty pool fail-fast (the error contract) ---
 
 test("empty pool fails fast: error names provider, pool path, and the SSM command; nothing goes out", async () => {
