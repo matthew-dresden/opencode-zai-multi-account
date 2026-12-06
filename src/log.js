@@ -6,7 +6,7 @@
 // sink is ZAI_MULTI_ACCOUNT_LOG (append) or stderr when unset. Log-write
 // failures are swallowed by design: observability must never break a request.
 import { appendFileSync } from "node:fs"
-import { logPath } from "./config.js"
+import { logPath, PLUGIN_ERROR_PREFIX } from "./config.js"
 
 export function maskKey(key) {
   if (typeof key !== "string" || key.length < 8) return "****"
@@ -25,7 +25,7 @@ export function logLine(obj) {
 // Auth-path failures surface with this prefix so a live-session failure is
 // unmistakably the plugin's.
 export function pluginError(message) {
-  return new Error(`zai-multi-account: ${message}`)
+  return new Error(`${PLUGIN_ERROR_PREFIX}${message}`)
 }
 
 export function errText(err) {
