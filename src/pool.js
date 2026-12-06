@@ -12,18 +12,17 @@
 // are logged loudly on every load.
 //
 // Every load is classified, never collapsed into "empty": a file that is
-// unreadable (a stat failure other than ENOENT, or any read failure - an
-// ENOENT from the read itself, after a successful stat, counts), corrupt (not
-// valid JSON) or of an invalid shape records
+// unreadable (a stat failure other than ENOENT, or any read failure),
+// corrupt (not valid JSON) or of an invalid shape records
 // pool.loadFailure = { kind, detail[, code] } (null on a clean load or a
-// genuinely missing file: ENOENT is excused on the stat step only) so the
-// fail-fast error names the real cause. An unreadable READ is not cached
-// against the file mtime (chmod does not move it), so the next request
-// retries; corrupt and invalid-shape stay cached until the mtime moves. Entries dropped for lacking apiKey material are logged on every
-// load (pool_entries_dropped). Watcher-setup, watcher-close and discovery
-// failures are logged too; only ENOENT (nothing provisioned yet) is quiet.
-// Texts are fixed: a raw JSON.parse message can echo file content, so it is
-// never logged or interpolated.
+// genuinely missing file) so the fail-fast error names the real cause. An
+// unreadable READ is not cached against the file mtime (chmod does not move
+// it), so the next request retries; corrupt and invalid-shape stay cached
+// until the mtime moves. Entries dropped for lacking apiKey material are
+// logged on every load (pool_entries_dropped). Watcher-setup, watcher-close
+// and discovery failures are logged too; only ENOENT (nothing provisioned
+// yet) is quiet. Texts are fixed: a raw JSON.parse message can echo file
+// content, so it is never logged or interpolated.
 import { readFileSync, readdirSync, statSync, watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { accountsDir, poolPath as poolPathFor } from "./config.js"

@@ -92,7 +92,7 @@ provider, path, and SSM remediation:
 
 | Cause | Detail text after `pool file <path>` |
 | --- | --- |
-| file cannot be read (a stat failure other than ENOENT, or any read failure, e.g. `EISDIR`, `EACCES`, or `ENOENT` from the read after a successful stat) | `is unreadable (<errno message>); check the path and its permissions` |
+| file cannot be read (a stat failure other than ENOENT, or any read failure, e.g. `EISDIR`, `EACCES`) | `is unreadable (<errno message>); check the path and its permissions` |
 | file is not valid JSON | `is corrupt (not valid JSON); fix or re-derive it` |
 | JSON is neither an array nor an object with an `accounts` array | `has an invalid shape (...); fix or re-derive it` |
 | entries exist but none has a usable `apiKey` | `has N entries but none has a usable apiKey (a non-empty string); fix or re-derive it` |
@@ -151,13 +151,11 @@ droppedCount, droppedIndices - the zero-based positions in the file - and a
 reason; never key material). A bare JSON array of accounts is also accepted.
 A file that cannot be used at all is classified on load:
 
-- `unreadable`: a stat failure other than ENOENT, or any read failure. ENOENT
-  is excused on the stat step only (a file that does not exist is the
-  documented not-provisioned case, not a load failure); an ENOENT from the
-  read itself (file removed between stat and read) is `unreadable` with code
-  `ENOENT`. An unreadable read is **not** cached against the file's mtime
-  (changing permissions does not move it), so the next request retries the
-  read and fixing the permissions takes effect without a restart.
+- `unreadable`: a stat failure other than ENOENT, or any read failure. A file
+  that does not exist (ENOENT on stat) is the documented not-provisioned
+  case, not a load failure. An unreadable read is **not** cached against the
+  file's mtime (changing permissions does not move it), so the next request
+  retries the read and fixing the permissions takes effect without a restart.
 - `corrupt`: not valid JSON.
 - `invalid-shape`: neither an array nor an object with an `accounts` array.
   `corrupt` and `invalid-shape` stay cached until the file's mtime moves.

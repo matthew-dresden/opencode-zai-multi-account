@@ -408,23 +408,104 @@ test("a non-ENOENT stat failure on a LOADED pool clears accounts and mtime and c
 
 // --- read failures are retried; parse failures stay cached against the mtime ---
 
-test("a read failure (EACCES) is not cached against the mtime: fixing permissions applies on the next read", () => {
+function assertNotRoot() {
   assert.notEqual(process.getuid(), 0, "precondition: root reads through chmod 000, so this test cannot prove anything as root")
+}
+
+test("a read failure (EACCES) is not cached against the mtime: fixing permissions applies on the next read", () => {
+  assertNotRoot()
   const id = "zai-max-pool-eacces"
   const T = Date.now() + 120000
   writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-ea-0001" }] }))
   utimesSync(poolPath(id), new Date(T), new Date(T))
-  chmodSync(poolPath(id), 0o000)
-  const pool = loadPool(id)
-  assert.deepEqual(pool.accounts, [])
-  assert.equal(pool.loadFailure?.kind, "unreadable")
-  assert.equal(pool.loadFailure?.code, "EACCES")
-  assert.equal(pool.mtimeMs, 0, "an unreadable file must not be cached against its mtime")
+  try {
+    chmodSync(poolPath(id), 0o000)
+    const pool = loadPool(id)
+    assert.deepEqual(pool.accounts, [])
+    assert.equal(pool.loadFailure?.kind, "unreadable")
+    assert.equal(pool.loadFailure?.code, "EACCES")
+    assert.equal(pool.mtimeMs, 0, "an unreadable file must not be cached against its mtime")
 
-  chmodSync(poolPath(id), 0o600) // chmod does not move the mtime
+    chmodSync(poolPath(id), 0o600) // chmod does not move the mtime
+    loadPool(id)
+    assert.equal(pool.loadFailure, null)
+    assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ea-0001"])
+  } finally {
+    chmodSync(poolPath(id), 0o600)
+  }
+})
+
+test("a pool loaded OK then force-reloaded while unreadable drops the stale mtime: a chmod restore applies without a force", () => {
+  assertNotRoot()
+  const id = "zai-max-pool-eacces-reload"
+  const T = Date.now() + 130000
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-er-0001" }] }))
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  const pool = loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-er-0001"])
+  assert.ok(pool.mtimeMs > 0, "the good load caches the mtime")
+  try {
+    chmodSync(poolPath(id), 0o000)
+    loadPool(id, { force: true }) // a watch event while the file is unreadable
+    assert.equal(pool.loadFailure?.kind, "unreadable")
+    assert.deepEqual(pool.accounts, [])
+    assert.equal(pool.mtimeMs, 0, "the previously cached mtime must be dropped")
+
+    chmodSync(poolPath(id), 0o600) // mtime untouched
+    loadPool(id)
+    assert.equal(pool.loadFailure, null)
+    assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-er-0001"])
+  } finally {
+    chmodSync(poolPath(id), 0o600)
+  }
+})
+
+// --- the file-missing branch of loadPool ---
+
+function fileMissingLines(id) {
+  return readLog().filter((l) => l.event === "pool_reloaded" && l.providerID === id && l.reason === "file missing")
+}
+
+test("a pool whose file is deleted is emptied, its mtime reset, and 'file missing' is logged", () => {
+  const id = "zai-max-pool-deleted"
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-dl-0001" }] }))
+  const pool = loadPool(id)
+  assert.equal(pool.accounts.length, 1)
+  assert.ok(pool.mtimeMs > 0)
+  assert.equal(fileMissingLines(id).length, 0)
+  rmSync(poolPath(id))
   loadPool(id)
-  assert.equal(pool.loadFailure, null)
-  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ea-0001"])
+  assert.deepEqual(pool.accounts, [])
+  assert.equal(pool.mtimeMs, 0)
+  const lines = fileMissingLines(id)
+  assert.equal(lines.length, 1)
+  assert.equal(lines[0].poolSize, 0)
+  assert.equal(lines[0].path, poolPath(id))
+  loadPool(id)
+  assert.equal(fileMissingLines(id).length, 1, "an already-empty unforced missing pool stays quiet")
+})
+
+test("a forced load of a never-existing file still logs 'file missing'", () => {
+  const id = "zai-max-pool-never"
+  loadPool(id, { force: true })
+  assert.equal(fileMissingLines(id).length, 1)
+})
+
+test("a file restored with the identical mtime after deletion is re-read (the missing branch reset the cached mtime)", () => {
+  const id = "zai-max-pool-restored"
+  const T = Date.now() + 140000
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "old", apiKey: "key-rs-0001" }] }))
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  const pool = loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-rs-0001"])
+  rmSync(poolPath(id))
+  loadPool(id)
+  assert.deepEqual(pool.accounts, [])
+  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ label: "new", apiKey: "key-rs-0002" }] }))
+  chmodSync(poolPath(id), 0o600)
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-rs-0002"])
 })
 
 test("a corrupt file stays cached against its mtime (no re-read until it changes)", () => {
