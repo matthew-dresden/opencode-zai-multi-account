@@ -46,7 +46,7 @@
 //
 // The quota-wait, request-body, model-profile, pool, rotation, hold, config,
 // and log helpers live in src/ as dependency-free modules.
-import { PROVIDER_PREFIX, failFastMessage, quotaWaitEnabled, quotaWaitMaxMs, quotaPollMs, maxRetryAttempts, cooldownMs } from "./src/config.js"
+import { PROVIDER_PREFIX, failFastMessage, validateConfig, quotaWaitEnabled, quotaWaitMaxMs, quotaPollMs, maxRetryAttempts, cooldownMs } from "./src/config.js"
 import { logLine, maskKey, pluginError, errText, isSubscriptionEndpoint, requestUrl } from "./src/log.js"
 import { discoverPoolProviders, getPool, loadPool, watchPool, disposeWatchers, pathOf } from "./src/pool.js"
 import { activeUsableIndex, advanceActive, cooldown, disable, earliestCoolingExpiry } from "./src/rotation.js"
@@ -119,6 +119,10 @@ async function resolveUsableIndex(providerID) {
 export default {
   id: "zai-multi-account",
   async setup(ctx) {
+    // Fail the plugin load loudly on an invalid numeric knob - before pool
+    // discovery or any hook registration - instead of mid-request.
+    validateConfig()
+
     // Announce every provisioned pool at startup and watch it for edits.
     // Pools provisioned later announce on first use (lazy plugin_loaded).
     for (const providerID of discoverPoolProviders(PROVIDER_PREFIX)) {

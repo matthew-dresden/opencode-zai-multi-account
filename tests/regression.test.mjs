@@ -140,16 +140,157 @@ test("tunables are read lazily from env at use time", () => {
     for (const key of Object.keys(process.env)) {
       if (!(key in prev)) delete process.env[key]
     }
+    Object.assign(process.env, prev)
   }
 })
 
-test("invalid numeric env falls back to the documented default", () => {
-  process.env.ZAI_QUOTA_POLL_MS = "soon"
-  assert.equal(config.quotaPollMs(), 300000)
-  process.env.ZAI_MAX_RETRY_ATTEMPTS = "-5"
-  assert.equal(config.maxRetryAttempts(), 24)
-  delete process.env.ZAI_QUOTA_POLL_MS
-  delete process.env.ZAI_MAX_RETRY_ATTEMPTS
+// --- numeric env validation (fail fast, no silent defaults) ---
+
+// The estate's two non-default knobs: plain numbers, both valid.
+const FLEET_QUOTA_WAIT_MAX_MS = "691200000"
+const FLEET_MAX_RETRY_ATTEMPTS = "2400"
+
+const NUMERIC_KNOBS = [
+  { variable: "ZAI_QUOTA_WAIT_MAX_MS", getter: "quotaWaitMaxMs", dflt: 21600000 },
+  { variable: "ZAI_QUOTA_POLL_MS", getter: "quotaPollMs", dflt: 300000 },
+  { variable: "ZAI_MAX_RETRY_ATTEMPTS", getter: "maxRetryAttempts", dflt: 24 },
+  { variable: "ZAI_ROTATE_COOLDOWN_MS", getter: "cooldownMs", dflt: 60000 },
+]
+const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc"]
+
+// Runs fn with exactly the given env overrides (null = unset), then restores
+// every touched variable to its prior state so nothing leaks across tests.
+async function withEnv(overrides, fn) {
+  const prev = {}
+  for (const key of Object.keys(overrides)) prev[key] = process.env[key]
+  try {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === null) delete process.env[key]
+      else process.env[key] = value
+    }
+    return await fn()
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+const unsetAllKnobs = Object.fromEntries(NUMERIC_KNOBS.map((k) => [k.variable, null]))
+
+test("numeric getters throw a plugin-attributed error naming variable, value, validity and remediation for every invalid value", async () => {
+  for (const { variable, getter, dflt } of NUMERIC_KNOBS) {
+    for (const value of INVALID_VALUES) {
+      await withEnv({ ...unsetAllKnobs, [variable]: value }, () => {
+        let err
+        try {
+          config[getter]()
+        } catch (e) {
+          err = e
+        }
+        const label = `${getter} with ${variable}=${JSON.stringify(value)}`
+        assert.ok(err instanceof Error, `${label} must throw`)
+        assert.match(err.message, /^zai-multi-account: /, `${label}: plugin attribution`)
+        assert.ok(err.message.includes(variable), `${label}: names the variable, got: ${err.message}`)
+        assert.ok(err.message.includes(JSON.stringify(value)), `${label}: names the offending value, got: ${err.message}`)
+        assert.match(err.message, /positive finite number/, `${label}: states what is valid`)
+        assert.ok(err.message.includes(`unset it to use the default ${dflt}`), `${label}: remediation names the default, got: ${err.message}`)
+      })
+    }
+  }
+})
+
+test("the offending value is bounded in the error message", async () => {
+  const huge = "x".repeat(5000)
+  await withEnv({ ZAI_QUOTA_POLL_MS: huge }, () => {
+    assert.throws(
+      () => config.quotaPollMs(),
+      (err) => err.message.includes("ZAI_QUOTA_POLL_MS") && err.message.length < 500 && !err.message.includes(huge),
+    )
+  })
+})
+
+test("unset numeric env yields the documented default for every knob", async () => {
+  await withEnv(unsetAllKnobs, () => {
+    for (const { getter, dflt } of NUMERIC_KNOBS) assert.equal(config[getter](), dflt, getter)
+  })
+})
+
+test("valid numeric env is honored, including fractional and fleet-sized values", async () => {
+  for (const { variable, getter } of NUMERIC_KNOBS) {
+    await withEnv({ ...unsetAllKnobs, [variable]: "777" }, () => assert.equal(config[getter](), 777, getter))
+    await withEnv({ ...unsetAllKnobs, [variable]: "0.5" }, () => assert.equal(config[getter](), 0.5, getter))
+  }
+  await withEnv(
+    { ...unsetAllKnobs, ZAI_QUOTA_WAIT_MAX_MS: FLEET_QUOTA_WAIT_MAX_MS, ZAI_MAX_RETRY_ATTEMPTS: FLEET_MAX_RETRY_ATTEMPTS },
+    () => {
+      assert.doesNotThrow(() => config.validateConfig())
+      assert.equal(config.quotaWaitMaxMs(), 691200000)
+      assert.equal(config.maxRetryAttempts(), 2400)
+    },
+  )
+})
+
+test("validateConfig passes with all numeric env unset and with all valid", async () => {
+  await withEnv(unsetAllKnobs, () => assert.doesNotThrow(() => config.validateConfig()))
+  const valid = Object.fromEntries(NUMERIC_KNOBS.map((k) => [k.variable, "42"]))
+  await withEnv(valid, () => assert.doesNotThrow(() => config.validateConfig()))
+})
+
+test("validateConfig throws for each knob when that knob alone is invalid", async () => {
+  for (const { variable } of NUMERIC_KNOBS) {
+    await withEnv({ ...unsetAllKnobs, [variable]: "-5" }, () => {
+      assert.throws(() => config.validateConfig(), (err) => err.message.includes(variable) && err.message.includes('"-5"'))
+    })
+  }
+})
+
+test("validateConfig fails on the first invalid knob in documented order", async () => {
+  await withEnv({ ...unsetAllKnobs, ZAI_QUOTA_POLL_MS: "bad-poll", ZAI_ROTATE_COOLDOWN_MS: "bad-cooldown" }, () => {
+    assert.throws(() => config.validateConfig(), (err) => err.message.includes("ZAI_QUOTA_POLL_MS") && !err.message.includes("ZAI_ROTATE_COOLDOWN_MS"))
+  })
+})
+
+test("setup() rejects before registering any hook when a numeric knob is invalid", async () => {
+  for (const { variable } of NUMERIC_KNOBS) {
+    await withEnv({ ...unsetAllKnobs, [variable]: "" }, async () => {
+      const { ctx, hooks } = makeCtx()
+      await assert.rejects(
+        () => mod.default.setup(ctx),
+        (err) => /^zai-multi-account: /.test(err.message) && err.message.includes(variable),
+      )
+      assert.equal(hooks.size, 0, `no hook may be registered when ${variable} is invalid`)
+    })
+  }
+})
+
+test("setup() rejects before pool discovery when a numeric knob is invalid", async () => {
+  writePool("zai-max-cfg-probe", [{ label: "p", type: "plan", apiKey: "cfgP-key-alpha-1" }])
+  await withEnv({ ...unsetAllKnobs, ZAI_MAX_RETRY_ATTEMPTS: "0" }, async () => {
+    const before = readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === "zai-max-cfg-probe").length
+    const { ctx } = makeCtx()
+    await assert.rejects(() => mod.default.setup(ctx), /ZAI_MAX_RETRY_ATTEMPTS/)
+    const after = readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === "zai-max-cfg-probe").length
+    assert.equal(after, before, "an invalid knob must fail before any pool is announced")
+  })
+})
+
+test("setup() succeeds with the fleet values", async () => {
+  await withEnv({ ...unsetAllKnobs, ZAI_QUOTA_WAIT_MAX_MS: FLEET_QUOTA_WAIT_MAX_MS, ZAI_MAX_RETRY_ATTEMPTS: FLEET_MAX_RETRY_ATTEMPTS }, async () => {
+    const { ctx } = makeCtx()
+    const cleanup = await mod.default.setup(ctx)
+    assert.equal(typeof cleanup, "function")
+    cleanup()
+  })
+})
+
+test("blank ZAI_QUOTA_WAIT_DISABLED / ZAI_MULTI_ACCOUNT_LOG / ZAI_ACCOUNTS_DIR semantics are unchanged", async () => {
+  await withEnv({ ZAI_QUOTA_WAIT_DISABLED: "", ZAI_MULTI_ACCOUNT_LOG: "", ZAI_ACCOUNTS_DIR: "" }, () => {
+    assert.equal(config.quotaWaitEnabled(), true)
+    assert.equal(config.logPath(), null)
+    assert.match(config.accountsDir(), /\.local\/share\/opencode$/)
+  })
 })
 
 // --- fail-fast message contract ---

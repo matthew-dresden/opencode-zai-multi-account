@@ -207,6 +207,18 @@ file and hold independently.
 All values are read lazily at use time, so retuning applies without a
 restart or re-import.
 
+The four numeric knobs (`ZAI_QUOTA_WAIT_MAX_MS`, `ZAI_QUOTA_POLL_MS`,
+`ZAI_MAX_RETRY_ATTEMPTS`, `ZAI_ROTATE_COOLDOWN_MS`) are validated, never
+silently defaulted: **unset** uses the default above; **set** must be a finite
+number greater than 0. Anything else - non-numeric text, `0`, a negative
+number, `Infinity`, `NaN`, or a blank/whitespace-only value (blank counts as
+set, so it is invalid) - throws a `zai-multi-account:` error naming the
+variable, the offending value, and the fix (set a positive number, or unset it
+to use the default). The check runs at plugin load (`setup`), so a bad value
+fails the load before any request; a value retuned to an invalid one at runtime
+fails at the next use (the auth path throws, the guarded retry/response hooks
+log it and leave the host default in place).
+
 ## Design notes
 
 - **Unscoped hooks + prefix filter** (deliberate, over `{providerID}`
