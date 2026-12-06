@@ -10,7 +10,7 @@
 // tens of milliseconds. No sleeps.
 import { test, after } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "node:fs"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { withEnv } from "./helpers/env.mjs"
@@ -222,6 +222,139 @@ test("empty pool fails fast: error names provider, pool path, and the SSM comman
   assert.equal(event.request.headers.get("authorization"), null, "no request may escape without credentials")
   const logged = readLog().find((l) => l.event === "request_error" && l.providerID === "zai-max-nosuch" && l.scope === "resolve")
   assert.ok(logged, "the fail-fast must be logged loudly")
+})
+
+// --- pool load failures name the real cause (not "missing or empty") ---
+
+function writeRawPool(providerID, text) {
+  const path = pathOf(providerID)
+  writeFileSync(path, text)
+  utimesSync(path, new Date(), new Date(Date.now() + 60000))
+}
+
+async function failFastError(providerID) {
+  const event = reqEvent(providerID)
+  let caught
+  await hooks.get("http.request").cb(event).catch((err) => {
+    caught = err
+  })
+  assert.ok(caught, `request for ${providerID} must fail fast`)
+  assert.equal(event.request.headers.get("authorization"), null, "no request may escape without credentials")
+  return caught.message
+}
+
+function errorMessageOf(fn) {
+  try {
+    fn()
+  } catch (err) {
+    return err.message
+  }
+  throw new Error("precondition: the syscall was expected to fail")
+}
+
+function assertFailFastContract(message, providerID) {
+  assert.match(message, new RegExp(`provider "${providerID}" has no usable keys`))
+  assert.ok(message.includes(pathOf(providerID)), "message must name the pool path")
+  assert.match(message, new RegExp(`aws ssm get-parameter --name /brimcapitalgroup/${providerID}/api-key --with-decryption`))
+}
+
+test("corrupt pool file: fail-fast says corrupt (never 'missing or empty') and leaks no parser text", async () => {
+  const id = "zai-max-corrupt"
+  const bad = "key-leak-0002 is not json"
+  let parserMessage
+  try {
+    JSON.parse(bad)
+  } catch (err) {
+    parserMessage = err.message
+  }
+  writeRawPool(id, bad)
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is corrupt (not valid JSON); fix or re-derive it. Provision a key with:`), message)
+  assert.doesNotMatch(message, /missing or empty/)
+  assert.ok(!message.includes(parserMessage) && !message.includes("key-leak-0002"), "error text must not leak parser output or file content")
+  const PARSER_FRAGMENTS = /Unexpected token|position \d+|in JSON/
+  assert.doesNotMatch(message, PARSER_FRAGMENTS)
+  const logged = readLog().find((l) => l.event === "request_error" && l.providerID === id && l.scope === "resolve")
+  assert.ok(logged, "the fail-fast must be logged loudly")
+  const serialized = JSON.stringify(logged)
+  assert.ok(!serialized.includes("key-leak-0002"))
+  assert.doesNotMatch(serialized, PARSER_FRAGMENTS)
+})
+
+test("unreadable pool file (path is a directory): fail-fast says unreadable with the errno code", async () => {
+  const id = "zai-max-unreadable"
+  mkdirSync(pathOf(id))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  const detail = errorMessageOf(() => readFileSync(pathOf(id), "utf-8"))
+  assert.match(detail, /EISDIR/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is unreadable (${detail}); check the path and its permissions. Provision a key with:`), message)
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("pool directory without search permission (stat EACCES): fail-fast says unreadable, never 'missing or empty'", async () => {
+  assert.notEqual(process.getuid(), 0, "precondition: root ignores directory permissions, so this test cannot prove anything as root")
+  const id = "zai-max-eacces"
+  const dir = join(work, "eacces-dir")
+  mkdirSync(dir)
+  chmodSync(dir, 0o000)
+  process.env.ZAI_ACCOUNTS_DIR = dir
+  try {
+    const message = await failFastError(id)
+    assertFailFastContract(message, id)
+    const detail = errorMessageOf(() => statSync(pathOf(id)))
+    assert.match(detail, /EACCES/)
+    assert.ok(message.includes(`pool file ${pathOf(id)} is unreadable (${detail}); check the path and its permissions. Provision a key with:`), message)
+    assert.doesNotMatch(message, /missing or empty/)
+  } finally {
+    chmodSync(dir, 0o700)
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+})
+
+test("invalid-shape pool file: fail-fast says invalid shape", async () => {
+  const id = "zai-max-badshape"
+  writeRawPool(id, '{"accounts":"nope"}')
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.ok(
+    message.includes(`pool file ${pathOf(id)} has an invalid shape (expected a JSON array of accounts or an object with an "accounts" array); fix or re-derive it. Provision a key with:`),
+    message,
+  )
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("pool whose entries all lack a usable apiKey: fail-fast says N entries but none usable", async () => {
+  const id = "zai-max-alldropped"
+  writeRawPool(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b", apiKey: "" }, { label: "c", apiKey: 7 }] }))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.ok(message.includes(`pool file ${pathOf(id)} has 3 entries but none has a usable apiKey (a non-empty string); fix or re-derive it. Provision a key with:`), message)
+  assert.doesNotMatch(message, /missing or empty/)
+  const dropped = readLog().find((l) => l.event === "pool_entries_dropped" && l.providerID === id)
+  assert.ok(dropped, "the dropped entries must be logged")
+  assert.deepEqual(dropped.droppedIndices, [0, 1, 2])
+})
+
+test("pool with exactly one unusable entry: fail-fast says 1 entries but none usable, not 'missing or empty'", async () => {
+  const id = "zai-max-oneunusable"
+  writeRawPool(id, JSON.stringify({ accounts: [{ label: "only", apiKey: "" }] }))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.ok(message.includes(`pool file ${pathOf(id)} has 1 entries but none has a usable apiKey (a non-empty string); fix or re-derive it. Provision a key with:`), message)
+  const dropped = readLog().filter((l) => l.event === "pool_entries_dropped" && l.providerID === id)
+  assert.equal(dropped.length, 1)
+  assert.deepEqual(dropped[0].droppedIndices, [0])
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("a genuinely empty accounts list keeps the 'missing or empty' text", async () => {
+  const id = "zai-max-emptylist"
+  writeRawPool(id, '{"accounts":[]}')
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is missing or empty. Provision a key with:`), message)
 })
 
 test("attribution: the thrown and the logged fail-fast error each carry the plugin prefix exactly once", async () => {

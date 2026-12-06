@@ -8,7 +8,9 @@
 //     chmod 600; ZAI_ACCOUNTS_DIR overrides the base dir), reloaded
 //     event-driven via fs.watch plus an mtime re-check on every read - no
 //     periodic timers
-//   - fail-fast on missing/empty/exhausted pools: a request to any
+//   - fail-fast on an unusable pool, naming the real cause: missing/empty,
+//     unreadable, corrupt, invalid shape, no entry with a usable apiKey, all
+//     keys hard-disabled, or hold budget exhausted. A request to any
 //     zai-max-* provider without a usable key raises a plugin-attributed
 //     error naming the provider, the expected pool path, and the SSM
 //     remediation command (this REPLACES the v1 empty-pool fail-soft
@@ -53,7 +55,7 @@
 // and log helpers live in src/ as dependency-free modules.
 import { PROVIDER_PREFIX, failFastMessage, validateConfig, quotaWaitEnabled, quotaWaitMaxMs, quotaPollMs, maxRetryAttempts, cooldownMs } from "./src/config.js"
 import { logLine, maskKey, pluginError, errText, isSubscriptionEndpoint, requestUrl } from "./src/log.js"
-import { discoverPoolProviders, getPool, loadPool, watchPool, disposeWatchers, pathOf } from "./src/pool.js"
+import { discoverPoolProviders, getPool, loadPool, watchPool, disposeWatchers, pathOf, poolUnusableDetail } from "./src/pool.js"
 import { activeUsableIndex, advanceActive, cooldown, disable, earliestCoolingExpiry } from "./src/rotation.js"
 import { HoldStash, stashWaitMs, decideRetry } from "./src/holds.js"
 import { withProfileBody } from "./src/request-body.js"
@@ -66,9 +68,11 @@ function owns(providerID) {
 }
 
 // Resolves a usable pool index for an outgoing request. Fails fast (throws
-// plugin-attributed errors) when the pool is empty, every key is
-// hard-disabled, or the all-cooling hold budget is exhausted - the request
-// is never issued without credentials. When keys are merely cooling down,
+// plugin-attributed errors) when the pool has no usable key (the error names
+// the real cause: missing/empty, unreadable, corrupt, invalid shape, or no
+// entry with a usable apiKey), every key is hard-disabled, or the
+// all-cooling hold budget is exhausted - the request is never issued without
+// credentials. When keys are merely cooling down,
 // the cooldown window surfaces as latency: the hold waits until the
 // earliest expiry, bounded by the budgets.
 async function resolveUsableIndex(providerID) {
@@ -76,7 +80,7 @@ async function resolveUsableIndex(providerID) {
   watchPool(providerID) // no-op once watching; starts if the dir now exists
   const pool = getPool(providerID)
   if (pool.accounts.length === 0) {
-    throw pluginError(failFastMessage(providerID, pathOf(providerID), "is missing or empty"))
+    throw pluginError(failFastMessage(providerID, pathOf(providerID), poolUnusableDetail(pool)))
   }
   const from = pool.active
   let idx = activeUsableIndex(pool)

@@ -1,7 +1,7 @@
 // Per-provider key-pool registry.
 //
 // One isolated pool per provider id (state lives in the pool object):
-//   { providerID, accounts, active, disabled, limitedUntil, ... }
+//   { providerID, accounts, active, disabled, limitedUntil, loadFailure, ... }
 // There is no shared or global pool state - a quota hold, cooldown, or
 // disable on one provider can never touch another.
 //
@@ -10,13 +10,30 @@
 // watch target) plus an mtime re-check on every read. No periodic timers.
 // Pool files are never written by this plugin; permissions looser than 0600
 // are logged loudly on every load.
+//
+// Every load is classified, never collapsed into "empty": a file that is
+// unreadable (a stat failure other than ENOENT, or any read failure),
+// corrupt (not valid JSON) or of an invalid shape records
+// pool.loadFailure = { kind, detail[, code] } (null on a clean load or a
+// genuinely missing file) so the fail-fast error names the real cause. An
+// unreadable READ is not cached against the file mtime (chmod does not move
+// it), so the next request retries; corrupt and invalid-shape stay cached
+// until the mtime moves. Entries dropped for lacking apiKey material are
+// logged on every load (pool_entries_dropped). Watcher-setup, watcher-close
+// and discovery failures are logged too; only ENOENT (nothing provisioned
+// yet) is quiet. Texts are fixed: a raw JSON.parse message can echo file
+// content, so it is never logged or interpolated.
 import { readFileSync, readdirSync, statSync, watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { accountsDir, poolPath as poolPathFor } from "./config.js"
-import { logLine } from "./log.js"
+import { errCode, errText, logLine } from "./log.js"
 
 const pools = new Map() // providerID -> pool state
 const watchers = new Map() // providerID -> { watcher, debounce }
+const watchFailuresLogged = new Set() // `${providerID}:${code}` already reported
+
+const DROP_REASON = "missing-or-empty-string-apiKey"
+const SHAPE_DETAIL = 'expected a JSON array of accounts or an object with an "accounts" array'
 
 // The pool file path is derived lazily on every use so a ZAI_ACCOUNTS_DIR
 // retune applies without a restart.
@@ -40,28 +57,78 @@ export function getPool(providerID) {
       mtimeMs: 0,
       announced: false,
       loadedAt: 0,
+      loadFailure: null, // { kind, detail[, code] } of the last load, or null
+      entryCount: 0, // entries present in the last successfully parsed file
     }
     pools.set(providerID, pool)
   }
   return pool
 }
 
-// Pure shape parse: accepts the documented {"accounts":[...]} envelope or a
-// bare array; keeps only entries with non-empty string apiKey material.
-export function parsePool(raw) {
-  const accounts = Array.isArray(raw) ? raw : raw?.accounts
-  if (!Array.isArray(accounts)) return []
-  return accounts
-    .filter((a) => a && typeof a.apiKey === "string" && a.apiKey.length > 0)
-    .map((a, i) => ({ label: typeof a.label === "string" ? a.label : `key-${i + 1}`, type: typeof a.type === "string" ? a.type : "plan", apiKey: a.apiKey }))
+// Shared inspector: accepts the documented {"accounts":[...]} envelope or a
+// bare array; keeps only entries with non-empty string apiKey material and
+// reports the indices (in the file) of the entries it dropped. shapeValid is
+// false when the JSON is neither an array nor an object with an accounts array.
+export function inspectPool(raw) {
+  const entries = Array.isArray(raw) ? raw : raw?.accounts
+  if (!Array.isArray(entries)) return { shapeValid: false, entryCount: 0, accounts: [], droppedIndices: [] }
+  const accounts = []
+  const droppedIndices = []
+  entries.forEach((a, index) => {
+    if (!(a && typeof a.apiKey === "string" && a.apiKey.length > 0)) {
+      droppedIndices.push(index)
+      return
+    }
+    accounts.push({
+      label: typeof a.label === "string" ? a.label : `key-${accounts.length + 1}`,
+      type: typeof a.type === "string" ? a.type : "plan",
+      apiKey: a.apiKey,
+    })
+  })
+  return { shapeValid: true, entryCount: entries.length, accounts, droppedIndices }
 }
 
-function statPool(path) {
+function unreadableFailure(err) {
+  return { kind: "unreadable", code: errCode(err), detail: errText(err) }
+}
+
+// Read + parse + inspect one pool file. Returns { failure } or the
+// inspection. The corrupt detail is fixed text: the JSON.parse error is
+// deliberately discarded because its message can echo file content.
+function readPoolFile(path) {
+  let text
   try {
-    return statSync(path)
-  } catch {
-    return null
+    text = readFileSync(path, "utf-8")
+  } catch (err) {
+    return { failure: unreadableFailure(err) }
   }
+  let raw
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return { failure: { kind: "corrupt", detail: "not valid JSON" } }
+  }
+  const inspected = inspectPool(raw)
+  if (!inspected.shapeValid) return { failure: { kind: "invalid-shape", detail: SHAPE_DETAIL } }
+  return inspected
+}
+
+// The fail-fast detail for a pool without usable accounts, derived from how
+// the last load went. "is missing or empty" is reserved for the genuinely
+// missing/empty case.
+export function poolUnusableDetail(pool) {
+  const failure = pool.loadFailure
+  if (failure?.kind === "unreadable") return `is unreadable (${failure.detail}); check the path and its permissions`
+  if (failure?.kind === "corrupt") return `is corrupt (${failure.detail}); fix or re-derive it`
+  if (failure?.kind === "invalid-shape") return `has an invalid shape (${failure.detail}); fix or re-derive it`
+  if (pool.entryCount > 0) return `has ${pool.entryCount} entries but none has a usable apiKey (a non-empty string); fix or re-derive it`
+  return "is missing or empty"
+}
+
+function recordFailure(pool, providerID, path, failure) {
+  pool.loadFailure = failure
+  pool.entryCount = 0
+  logLine({ event: "request_error", providerID, scope: "pool_load", cause: failure.kind, code: failure.code, detail: failure.detail, path })
 }
 
 // Load (or re-load) the pool for a provider. Reads only when the file mtime
@@ -70,8 +137,23 @@ function statPool(path) {
 export function loadPool(providerID, { force = false, announce = true } = {}) {
   const pool = getPool(providerID)
   const path = pathOf(providerID)
-  const stat = statPool(path)
+  let stat = null
+  try {
+    stat = statSync(path)
+  } catch (err) {
+    // Only ENOENT means "not provisioned"; every other stat failure (ENOTDIR,
+    // EACCES, ...) is a real, named cause. (throwIfNoEntry:false is not used:
+    // it also swallows ENOTDIR.)
+    if (err?.code !== "ENOENT") {
+      pool.accounts = []
+      pool.mtimeMs = 0
+      recordFailure(pool, providerID, path, unreadableFailure(err))
+      return pool
+    }
+  }
   if (!stat) {
+    pool.loadFailure = null
+    pool.entryCount = 0
     if (pool.accounts.length > 0 || force) {
       pool.accounts = []
       pool.mtimeMs = 0
@@ -82,12 +164,25 @@ export function loadPool(providerID, { force = false, announce = true } = {}) {
   const mtimeMs = stat.mtimeMs
   if (!force && pool.loadedAt > 0 && mtimeMs === pool.mtimeMs) return pool
 
+  pool.loadFailure = null
+  pool.entryCount = 0
   let accounts = []
-  try {
-    accounts = parsePool(JSON.parse(readFileSync(path, "utf-8")))
-  } catch (err) {
-    accounts = []
-    logLine({ event: "request_error", providerID, scope: "pool_load", error: err?.message || String(err), path })
+  const result = readPoolFile(path)
+  if (result.failure) {
+    recordFailure(pool, providerID, path, result.failure)
+  } else {
+    accounts = result.accounts
+    pool.entryCount = result.entryCount
+    if (result.droppedIndices.length > 0) {
+      logLine({
+        event: "pool_entries_dropped",
+        providerID,
+        path,
+        droppedCount: result.droppedIndices.length,
+        droppedIndices: result.droppedIndices,
+        reason: DROP_REASON,
+      })
+    }
   }
   const perms = stat.mode & 0o777
   if ((perms & 0o077) !== 0) {
@@ -100,8 +195,14 @@ export function loadPool(providerID, { force = false, announce = true } = {}) {
     })
   }
   pool.accounts = accounts
-  pool.mtimeMs = mtimeMs
-  pool.loadedAt = Date.now()
+  // An unreadable READ is never cached against the mtime: chmod does not move
+  // it, so the next request must retry the read.
+  if (result.failure?.kind === "unreadable") {
+    pool.mtimeMs = 0
+  } else {
+    pool.mtimeMs = mtimeMs
+    pool.loadedAt = Date.now()
+  }
   if (pool.active >= pool.accounts.length) pool.active = 0
   if (!pool.announced) {
     pool.announced = true
@@ -119,12 +220,16 @@ export function loadPool(providerID, { force = false, announce = true } = {}) {
 // event after install can be dropped or delayed by FSEvents batching; the
 // mtime re-check on read is the safety net that keeps edits applying
 // without a restart.
-export function watchPool(providerID) {
+//
+// A watcher-setup failure other than ENOENT (the pool directory does not
+// exist yet: the documented not-provisioned case) is logged once per
+// provider+code. watchFn is injectable so the failure paths are testable.
+export function watchPool(providerID, { watchFn = watch } = {}) {
   if (watchers.has(providerID)) return
   const dir = dirname(pathOf(providerID))
   const file = basename(pathOf(providerID))
   try {
-    const watcher = watch(dir, (_event, filename) => {
+    const watcher = watchFn(dir, (_event, filename) => {
       if (filename !== null && filename !== file) return
       const existing = watchers.get(providerID)
       if (existing?.debounce) clearTimeout(existing.debounce)
@@ -137,30 +242,60 @@ export function watchPool(providerID) {
     })
     watcher.unref?.()
     watchers.set(providerID, { watcher, debounce: null })
-  } catch {
-    // The directory does not exist (no pool provisioned yet). The fail-fast
-    // path at request time names the expected path; watching stays off until
-    // a pool exists there.
+  } catch (err) {
+    // ENOENT: no pool directory yet. The fail-fast path at request time
+    // names the expected path; watching stays off until a pool exists there.
+    if (err?.code === "ENOENT") return
+    const code = errCode(err)
+    const memo = `${providerID}:${code}`
+    if (watchFailuresLogged.has(memo)) return // resolveUsableIndex calls this per request
+    watchFailuresLogged.add(memo)
+    logLine({
+      event: "pool_watch_failed",
+      providerID,
+      dir,
+      code,
+      error: errText(err),
+      remediation:
+        "live fs.watch reload is off for this provider; the mtime re-check on every read still applies, so edits are picked up on the next request. Fix the cause (permissions, watcher limits) and restart to re-enable live reload",
+    })
   }
 }
 
 export function disposeWatchers() {
-  for (const [, w] of watchers) {
+  for (const [providerID, w] of watchers) {
     if (w.debounce) clearTimeout(w.debounce)
     try {
       w.watcher.close()
-    } catch {}
+    } catch (err) {
+      logLine({ event: "pool_watcher_close_failed", providerID, error: errText(err) })
+    }
   }
   watchers.clear()
+  watchFailuresLogged.clear()
 }
 
 // Discover provisioned pools on disk at setup time (zai-accounts-<prefix>*.json)
 // so plugin_loaded is emitted per provider without waiting for first traffic.
-export function discoverPoolProviders(prefix) {
-  let entries = []
+// ENOENT (no pool directory yet) is quiet; any other readdir failure is
+// logged and yields [] - setup must not die for providers whose pool files
+// are individually readable, they still load lazily on first request.
+// readdirFn is injectable so the failure paths are testable.
+export function discoverPoolProviders(prefix, { readdirFn = readdirSync } = {}) {
+  const dir = accountsDir()
+  let entries
   try {
-    entries = readdirSync(accountsDir())
-  } catch {
+    entries = readdirFn(dir)
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      logLine({
+        event: "pool_discovery_failed",
+        dir,
+        code: errCode(err),
+        error: errText(err),
+        note: "pools are not announced at startup; each pool still loads lazily on its first request",
+      })
+    }
     return []
   }
   return entries
