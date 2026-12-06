@@ -2,9 +2,9 @@
 // re-check, event-driven (fs.watch) reload, and discovery. Per-scenario
 // provider ids isolate pool state inside one module instance; files run in
 // separate processes so file-level env is safe.
-import { test, after } from "node:test"
+import { test, after, mock } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync } from "node:fs"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -24,6 +24,19 @@ function readLog() {
   } catch {
     return []
   }
+}
+
+const SHAPE_TEXT = 'expected a JSON array of accounts or an object with an "accounts" array'
+
+// The runtime's own message for a failing syscall, so exact assertions on
+// unreadable details stay deterministic across platforms.
+function errorMessageOf(fn) {
+  try {
+    fn()
+  } catch (err) {
+    return err.message
+  }
+  throw new Error("precondition: the syscall was expected to fail")
 }
 
 function writePool(providerID, accounts, mode) {
@@ -70,7 +83,12 @@ test("inspectPool defaults missing label/type and flags junk shapes invalid with
     assert.equal(inspected.shapeValid, false)
     assert.deepEqual(inspected.accounts, [])
     assert.deepEqual(inspected.droppedIndices, [])
+    assert.equal(inspected.entryCount, 0)
   }
+})
+
+test("inspectPool keeps apiKey material verbatim (no trimming or normalising)", () => {
+  assert.equal(inspectPool([{ apiKey: " key-pad-0001 " }]).accounts[0].apiKey, " key-pad-0001 ")
 })
 
 test("inspectPool numbers default labels by position among kept accounts, not by file index", () => {
@@ -283,6 +301,7 @@ test("corrupt pool JSON: classified corrupt, empty pool, and the log never carri
   assert.deepEqual(pool.accounts, [])
   assert.equal(pool.loadFailure?.kind, "corrupt")
   assert.equal(pool.loadFailure?.detail, "not valid JSON")
+  assert.equal(poolUnusableDetail(pool), "is corrupt (not valid JSON); fix or re-derive it")
   const line = poolLoadFailureLog(id)
   assert.ok(line, `pool_load failure must be logged, saw: ${JSON.stringify(readLog().map((l) => l.event))}`)
   assert.equal(line.cause, "corrupt")
@@ -303,12 +322,15 @@ test("unreadable pool (path is a directory, EISDIR): classified unreadable with 
   assert.deepEqual(pool.accounts, [])
   assert.equal(pool.loadFailure?.kind, "unreadable")
   assert.equal(pool.loadFailure?.code, "EISDIR")
-  assert.match(pool.loadFailure?.detail, /EISDIR/)
+  const expected = errorMessageOf(() => readFileSync(poolPath(id), "utf-8"))
+  assert.match(expected, /EISDIR/)
+  assert.equal(pool.loadFailure?.detail, expected)
+  assert.equal(poolUnusableDetail(pool), `is unreadable (${expected}); check the path and its permissions`)
   const line = poolLoadFailureLog(id)
   assert.ok(line, "pool_load failure must be logged")
   assert.equal(line.cause, "unreadable")
   assert.equal(line.code, "EISDIR")
-  assert.match(line.detail, /EISDIR/)
+  assert.equal(line.detail, expected)
 })
 
 test("a stat failure other than ENOENT (ENOTDIR) is unreadable, not 'file missing'", () => {
@@ -321,6 +343,10 @@ test("a stat failure other than ENOENT (ENOTDIR) is unreadable, not 'file missin
     assert.deepEqual(pool.accounts, [])
     assert.equal(pool.loadFailure?.kind, "unreadable")
     assert.equal(pool.loadFailure?.code, "ENOTDIR")
+    const expected = errorMessageOf(() => statSync(poolPath(id)))
+    assert.match(expected, /ENOTDIR/)
+    assert.equal(pool.loadFailure?.detail, expected)
+    assert.equal(poolUnusableDetail(pool), `is unreadable (${expected}); check the path and its permissions`)
     const line = poolLoadFailureLog(id)
     assert.ok(line, "stat failure must be logged")
     assert.equal(line.cause, "unreadable")
@@ -342,7 +368,8 @@ for (const [name, text] of [
     const pool = loadPool(id, { force: true })
     assert.deepEqual(pool.accounts, [])
     assert.equal(pool.loadFailure?.kind, "invalid-shape")
-    assert.match(pool.loadFailure?.detail, /accounts/)
+    assert.equal(pool.loadFailure?.detail, SHAPE_TEXT)
+    assert.equal(poolUnusableDetail(pool), `has an invalid shape (${SHAPE_TEXT}); fix or re-derive it`)
     const line = poolLoadFailureLog(id)
     assert.ok(line, "invalid shape must be logged, not silent")
     assert.equal(line.cause, "invalid-shape")
@@ -378,6 +405,10 @@ test("exactly one entry lacking a usable apiKey is reported as 1 entries with no
   assert.equal(pool.accounts.length, 0)
   assert.equal(poolUnusableDetail(pool), "has 1 entries but none has a usable apiKey (a non-empty string); fix or re-derive it")
   assert.notEqual(poolUnusableDetail(pool), "is missing or empty")
+  const events = droppedEvents(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].droppedCount, 1)
+  assert.deepEqual(events[0].droppedIndices, [0])
 })
 
 test("the missing-file branch resets a corrupt classification: no loadFailure, 'missing or empty'", () => {
@@ -396,7 +427,7 @@ test("the missing-file branch resets entryCount from a dropped-entries pool", ()
   writeRaw(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b" }] }))
   const pool = loadPool(id, { force: true })
   assert.equal(pool.entryCount, 2)
-  assert.match(poolUnusableDetail(pool), /has 2 entries but none has a usable apiKey/)
+  assert.equal(poolUnusableDetail(pool), "has 2 entries but none has a usable apiKey (a non-empty string); fix or re-derive it")
   rmSync(poolPath(id))
   loadPool(id, { force: true })
   assert.equal(pool.entryCount, 0)
@@ -434,14 +465,14 @@ test("a stat failure on a loaded all-dropped pool resets entryCount and reports 
     writeRaw(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b" }] }))
     const pool = loadPool(id, { force: true })
     assert.equal(pool.entryCount, 2)
-    assert.match(poolUnusableDetail(pool), /has 2 entries but none has a usable apiKey/)
+    assert.equal(poolUnusableDetail(pool), "has 2 entries but none has a usable apiKey (a non-empty string); fix or re-derive it")
     rmSync(sub, { recursive: true })
     writeFileSync(sub, "now a file")
     loadPool(id)
     assert.equal(pool.entryCount, 0)
     assert.equal(pool.loadFailure?.code, "ENOTDIR")
-    assert.match(poolUnusableDetail(pool), /^is unreadable \(.*ENOTDIR/)
-    assert.doesNotMatch(poolUnusableDetail(pool), /entries/)
+    const expected = errorMessageOf(() => statSync(poolPath(id)))
+    assert.equal(poolUnusableDetail(pool), `is unreadable (${expected}); check the path and its permissions`)
   } finally {
     process.env.ZAI_ACCOUNTS_DIR = work
   }
@@ -592,6 +623,17 @@ test("entries without a usable apiKey are dropped loudly: exact indices, count, 
   assert.equal(droppedEvents(id).length, 2, "the event fires on every load where entries were dropped")
 })
 
+test("a single dropped entry among good ones logs exactly one event with count 1 and its file index", () => {
+  const id = "zai-max-pool-drop-one"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-ok-0001" }, { label: "no-key" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ok-0001"])
+  const events = droppedEvents(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].droppedCount, 1)
+  assert.deepEqual(events[0].droppedIndices, [1])
+})
+
 test("no pool_entries_dropped event when every entry is usable", () => {
   const id = "zai-max-pool-nodrop"
   writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-nd-0001" }, { apiKey: "key-nd-0002" }] }))
@@ -679,6 +721,27 @@ test("disposeWatchers clears the watch-failure memo so the next setup logs again
   assert.equal(watchFailures(id).length, 2)
 })
 
+test("disposeWatchers forgets closed watchers: the next watchPool creates and later closes a NEW watcher", () => {
+  const id = "zai-max-watch-forget"
+  const created = []
+  const watchFn = () => {
+    const w = { closed: 0, unref() {}, close() { this.closed += 1 } }
+    created.push(w)
+    return w
+  }
+  watchPool(id, { watchFn })
+  assert.equal(created.length, 1)
+  watchPool(id, { watchFn })
+  assert.equal(created.length, 1, "a live watcher is never duplicated")
+  disposeWatchers()
+  assert.equal(created[0].closed, 1, "dispose closes the watcher exactly once")
+  watchPool(id, { watchFn })
+  assert.equal(created.length, 2, "after dispose a fresh watcher must be created")
+  disposeWatchers()
+  assert.equal(created[0].closed, 1, "the first watcher is not closed again")
+  assert.equal(created[1].closed, 1)
+})
+
 test("disposeWatchers logs a close failure and still closes every other watcher", () => {
   const closed = []
   const fakeWatch = (name, closeBehavior) => () => ({
@@ -698,6 +761,168 @@ test("disposeWatchers logs a close failure and still closes every other watcher"
   const line = readLog().find((l) => l.event === "pool_watcher_close_failed" && l.providerID === "zai-max-close-bad")
   assert.ok(line, "close failure must be logged")
   assert.equal(line.error, "close exploded")
+})
+
+// --- fresh pool state, cache boundaries, clamp, announce, perms ---
+
+test("getPool seeds a fresh, isolated, unloaded pool", () => {
+  const pool = getPool("zai-max-pool-fresh")
+  assert.equal(pool.providerID, "zai-max-pool-fresh")
+  assert.deepEqual(pool.accounts, [])
+  assert.equal(pool.active, 0)
+  assert.equal(pool.mtimeMs, 0)
+  assert.equal(pool.announced, false)
+  assert.equal(pool.loadedAt, 0)
+  assert.equal(pool.loadFailure, null)
+  assert.equal(pool.entryCount, 0)
+  assert.equal(getPool("zai-max-pool-fresh"), pool, "the registry returns the same pool on every call")
+})
+
+test("a file whose mtime is the epoch is still read on the first non-forced load (loadedAt guards the cache)", () => {
+  const id = "zai-max-pool-epoch"
+  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-ep-0001" }] }))
+  chmodSync(poolPath(id), 0o600)
+  utimesSync(poolPath(id), new Date(0), new Date(0))
+  const pool = loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ep-0001"])
+})
+
+test("a file whose mtime moved BACKWARDS is re-read (the cache compares for equality, not ordering)", () => {
+  const id = "zai-max-pool-older"
+  const T = Date.now() + 160000
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-new-0001" }] }))
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  const pool = loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-new-0001"])
+  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-old-0001" }] }))
+  utimesSync(poolPath(id), new Date(T - 100000), new Date(T - 100000))
+  loadPool(id)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-old-0001"])
+})
+
+test("a reload clamps an out-of-range active index back to 0 and keeps an in-range one", () => {
+  const id = "zai-max-pool-clamp"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-cl-0001" }, { apiKey: "key-cl-0002" }] }))
+  const pool = loadPool(id, { force: true })
+  pool.active = 1
+  loadPool(id, { force: true })
+  assert.equal(pool.active, 1, "an in-range active index survives a reload")
+  pool.active = 2
+  loadPool(id, { force: true })
+  assert.equal(pool.active, 0, "active === accounts.length is out of range")
+  pool.active = 7
+  loadPool(id, { force: true })
+  assert.equal(pool.active, 0)
+})
+
+test("loadPool with announce:false stays quiet on first load but still marks the pool announced", () => {
+  const id = "zai-max-pool-quiet"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-qt-0001" }] }))
+  const pool = loadPool(id, { force: true, announce: false })
+  assert.equal(readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === id).length, 0)
+  assert.equal(pool.announced, true)
+  loadPool(id, { force: true })
+  assert.equal(readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === id).length, 0, "an announced pool is never announced later")
+  const reload = readLog().find((l) => l.event === "pool_reloaded" && l.providerID === id)
+  assert.ok(reload, "the second load is a reload")
+  assert.equal(reload.poolSize, 1)
+  assert.equal(reload.path, poolPath(id))
+})
+
+for (const [label, mode, shown] of [
+  ["group-readable", 0o640, "0640"],
+  ["other-readable", 0o604, "0604"],
+]) {
+  test(`loadPool warns for a ${label} pool (${shown}) and reports the exact mode`, () => {
+    const id = `zai-max-pool-perm-${label}`
+    writePool(id, [{ apiKey: "perm-key-000002" }])
+    chmodSync(poolPath(id), mode)
+    loadPool(id, { force: true })
+    const warns = readLog().filter((l) => l.event === "pool_perms_warning" && l.providerID === id)
+    assert.equal(warns.length, 1)
+    assert.equal(warns[0].mode, shown)
+  })
+}
+
+// --- injected watcher: event filtering, debounce, forced reload, unref, dispose ---
+
+function capturingWatch() {
+  const w = {
+    unrefs: 0,
+    closed: 0,
+    unref() {
+      this.unrefs += 1
+    },
+    close() {
+      this.closed += 1
+    },
+  }
+  return { w, watchFn: (dir, cb) => ((w.dir = dir), (w.cb = cb), w) }
+}
+
+function reloadCount(id) {
+  return readLog().filter((l) => l.event === "pool_reloaded" && l.providerID === id).length
+}
+
+test("watch events: other files are ignored, a null filename and the pool file reload (forced), bursts collapse, dispose cancels the pending reload", () => {
+  const id = "zai-max-watch-events"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-we-0001" }] }))
+  loadPool(id, { force: true })
+  const { w, watchFn } = capturingWatch()
+  watchPool(id, { watchFn })
+  assert.equal(w.dir, work, "the parent directory is the watch target")
+  assert.equal(w.unrefs, 1, "the watcher must not keep the process alive")
+  const file = poolPath(id).split("/").pop()
+  const base = reloadCount(id)
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    w.cb("change", "unrelated.json")
+    mock.timers.tick(50)
+    assert.equal(reloadCount(id), base, "an event for another file must not reload")
+
+    w.cb("change", file)
+    w.cb("change", file)
+    mock.timers.tick(50)
+    assert.equal(reloadCount(id), base + 1, "a burst collapses into one reload, forced even though the mtime did not move")
+
+    w.cb("rename", null)
+    mock.timers.tick(50)
+    assert.equal(reloadCount(id), base + 2, "a null filename reloads unconditionally")
+
+    w.cb("change", file)
+    disposeWatchers()
+    mock.timers.tick(50)
+    assert.equal(reloadCount(id), base + 2, "dispose cancels a pending debounced reload")
+    assert.equal(w.closed, 1)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test("watchPool: a thrown null (no code, no message) is logged as UNKNOWN, never re-thrown", () => {
+  const id = "zai-max-watch-null"
+  assert.doesNotThrow(() => watchPool(id, { watchFn: () => { throw null } }))
+  const events = watchFailures(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].code, "UNKNOWN")
+  assert.equal(events[0].error, "null")
+})
+
+test("watchPool: an empty code is logged as-is and an empty message falls back to the error's string form", () => {
+  const id = "zai-max-watch-empty"
+  watchPool(id, { watchFn: () => { throw Object.assign(new Error(""), { code: "" }) } })
+  const events = watchFailures(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].code, "")
+  assert.equal(events[0].error, "Error")
+})
+
+test("discoverPoolProviders: a thrown null is logged as UNKNOWN and returns []; only <prefix>*.json names count", () => {
+  assert.deepEqual(discoverPoolProviders("zai-max-", { readdirFn: () => { throw null } }), [])
+  const line = readLog().find((l) => l.event === "pool_discovery_failed" && l.code === "UNKNOWN" && l.error === "null")
+  assert.ok(line, "a code-less, message-less failure is still logged")
+  const names = ["zai-accounts-zai-max-x.json", "zai-accounts-zai-max-y.json.bak", "zai-accounts-zai-max-z", "zai-accounts-other-w.json"]
+  assert.deepEqual(discoverPoolProviders("zai-max-", { readdirFn: () => names }), ["zai-max-x"])
 })
 
 // --- discovery failures ---

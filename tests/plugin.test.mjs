@@ -239,6 +239,15 @@ async function failFastError(providerID) {
   return caught.message
 }
 
+function errorMessageOf(fn) {
+  try {
+    fn()
+  } catch (err) {
+    return err.message
+  }
+  throw new Error("precondition: the syscall was expected to fail")
+}
+
 function assertFailFastContract(message, providerID) {
   assert.match(message, new RegExp(`provider "${providerID}" has no usable keys`))
   assert.ok(message.includes(pathOf(providerID)), "message must name the pool path")
@@ -257,7 +266,7 @@ test("corrupt pool file: fail-fast says corrupt (never 'missing or empty') and l
   writeRawPool(id, bad)
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /is corrupt \(not valid JSON\); fix or re-derive it/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is corrupt (not valid JSON); fix or re-derive it. Provision a key with:`), message)
   assert.doesNotMatch(message, /missing or empty/)
   assert.ok(!message.includes(parserMessage) && !message.includes("key-leak-0002"), "error text must not leak parser output or file content")
   const PARSER_FRAGMENTS = /Unexpected token|position \d+|in JSON/
@@ -274,7 +283,9 @@ test("unreadable pool file (path is a directory): fail-fast says unreadable with
   mkdirSync(pathOf(id))
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /is unreadable \(EISDIR/)
+  const detail = errorMessageOf(() => readFileSync(pathOf(id), "utf-8"))
+  assert.match(detail, /EISDIR/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is unreadable (${detail}); check the path and its permissions. Provision a key with:`), message)
   assert.doesNotMatch(message, /missing or empty/)
 })
 
@@ -283,7 +294,10 @@ test("invalid-shape pool file: fail-fast says invalid shape", async () => {
   writeRawPool(id, '{"accounts":"nope"}')
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /has an invalid shape/)
+  assert.ok(
+    message.includes(`pool file ${pathOf(id)} has an invalid shape (expected a JSON array of accounts or an object with an "accounts" array); fix or re-derive it. Provision a key with:`),
+    message,
+  )
   assert.doesNotMatch(message, /missing or empty/)
 })
 
@@ -292,7 +306,7 @@ test("pool whose entries all lack a usable apiKey: fail-fast says N entries but 
   writeRawPool(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b", apiKey: "" }, { label: "c", apiKey: 7 }] }))
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /has 3 entries but none has a usable apiKey/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} has 3 entries but none has a usable apiKey (a non-empty string); fix or re-derive it. Provision a key with:`), message)
   assert.doesNotMatch(message, /missing or empty/)
   const dropped = readLog().find((l) => l.event === "pool_entries_dropped" && l.providerID === id)
   assert.ok(dropped, "the dropped entries must be logged")
@@ -304,7 +318,10 @@ test("pool with exactly one unusable entry: fail-fast says 1 entries but none us
   writeRawPool(id, JSON.stringify({ accounts: [{ label: "only", apiKey: "" }] }))
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /has 1 entries but none has a usable apiKey \(a non-empty string\); fix or re-derive it/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} has 1 entries but none has a usable apiKey (a non-empty string); fix or re-derive it. Provision a key with:`), message)
+  const dropped = readLog().filter((l) => l.event === "pool_entries_dropped" && l.providerID === id)
+  assert.equal(dropped.length, 1)
+  assert.deepEqual(dropped[0].droppedIndices, [0])
   assert.doesNotMatch(message, /missing or empty/)
 })
 
@@ -313,7 +330,7 @@ test("a genuinely empty accounts list keeps the 'missing or empty' text", async 
   writeRawPool(id, '{"accounts":[]}')
   const message = await failFastError(id)
   assertFailFastContract(message, id)
-  assert.match(message, /is missing or empty/)
+  assert.ok(message.includes(`pool file ${pathOf(id)} is missing or empty. Provision a key with:`), message)
 })
 
 // --- 401/403 disable + rotation ---
