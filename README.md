@@ -306,6 +306,12 @@ Zero runtime dependencies. Node >= 20.
 - Publishing this plugin discloses the rotation/hold strategy, not any
   credential material.
 
+## Repository controls
+
+- **CODEOWNERS** (`.github/CODEOWNERS`): `@matthew-dresden` owns every path (`*`) and has explicit rules for these guarded paths: `.github/`, `package.json`, `ci/`, `scripts/`, `.gitleaks.toml`, `githooks/`, and `scripts/security/`. CODEOWNERS routes changes to these paths to the owner and requests the owner's review; the security kit is described in [`scripts/security/README.md`](./scripts/security/README.md). It blocks a merge only when branch protection enables "Require review from Code Owners", a repository setting that this change does not make. A test (`tests/repo-controls.test.mjs`) fails if an explicit rule names a path that no longer exists.
+- **Pull request template** (`.github/PULL_REQUEST_TEMPLATE.md`): the verdict gate. A PR stays draft until the code, test, doc, security, and changes-manifest judge verdicts all cover the current head. Any new commit voids prior verdicts. This is process policy: a merge needs a registered verdict-marker approval from an authorized actor plus green required checks, never green CI alone. The marker registry is declared by the repository owner, not by this repository. Branch protection enforces only the required status checks.
+- **Status checks this repository's workflows report**: `pr-title`, `lint`, `build`, `test`, `license-check`, `tarball-check`, and `version-immutability` (from `.github/workflows/ci.yml`; `version-immutability` is skipped for release-bot PRs), `gitleaks full-history scan` (from `.github/workflows/security.yml`), and `actionlint` (from `.github/workflows/actionlint.yml`, which runs on every pull request with no path filter so it always reports). Which checks are required is configured in the repository's branch protection (settings), not by those files, so this list does not name them.
+
 ## License
 
 Apache-2.0

@@ -1,0 +1,23 @@
+# Every rule names the same owner. The last matching pattern wins, so the
+# default comes first and the explicit rules below it take precedence.
+* @matthew-dresden
+
+# CI/CD workflows, this file, and the pull request template.
+/.github/ @matthew-dresden
+
+# Dependency manifest.
+/package.json @matthew-dresden
+
+# Release and version tooling, and the remaining scripts. The security kit
+# below is narrower than /scripts/ and so comes after it.
+/ci/ @matthew-dresden
+/scripts/ @matthew-dresden
+
+# Security baseline, scanner configuration, git hooks, and the security kit
+# (see scripts/security/README.md). The owner is requested for review on
+# changes to these paths. CODEOWNERS routes and requests owner review; it blocks
+# a merge only when branch protection enables "Require review from Code Owners",
+# a repository setting this file does not change.
+/.gitleaks.toml @matthew-dresden
+/githooks/ @matthew-dresden
+/scripts/security/ @matthew-dresden
