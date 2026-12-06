@@ -10,7 +10,7 @@
 // tens of milliseconds. No sleeps.
 import { test, after } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "node:fs"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -218,6 +218,88 @@ test("empty pool fails fast: error names provider, pool path, and the SSM comman
   assert.equal(event.request.headers.get("authorization"), null, "no request may escape without credentials")
   const logged = readLog().find((l) => l.event === "request_error" && l.providerID === "zai-max-nosuch" && l.scope === "resolve")
   assert.ok(logged, "the fail-fast must be logged loudly")
+})
+
+// --- pool load failures name the real cause (not "missing or empty") ---
+
+function writeRawPool(providerID, text) {
+  const path = pathOf(providerID)
+  writeFileSync(path, text)
+  utimesSync(path, new Date(), new Date(Date.now() + 60000))
+}
+
+async function failFastError(providerID) {
+  const event = reqEvent(providerID)
+  let caught
+  await hooks.get("http.request").cb(event).catch((err) => {
+    caught = err
+  })
+  assert.ok(caught, `request for ${providerID} must fail fast`)
+  assert.equal(event.request.headers.get("authorization"), null, "no request may escape without credentials")
+  return caught.message
+}
+
+function assertFailFastContract(message, providerID) {
+  assert.match(message, new RegExp(`provider "${providerID}" has no usable keys`))
+  assert.ok(message.includes(pathOf(providerID)), "message must name the pool path")
+  assert.match(message, new RegExp(`aws ssm get-parameter --name /brimcapitalgroup/${providerID}/api-key --with-decryption`))
+}
+
+test("corrupt pool file: fail-fast says corrupt (never 'missing or empty') and leaks no parser text", async () => {
+  const id = "zai-max-corrupt"
+  const bad = "key-leak-0002 is not json"
+  let parserMessage
+  try {
+    JSON.parse(bad)
+  } catch (err) {
+    parserMessage = err.message
+  }
+  writeRawPool(id, bad)
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /is corrupt \(not valid JSON\); fix or re-derive it/)
+  assert.doesNotMatch(message, /missing or empty/)
+  assert.ok(!message.includes(parserMessage) && !message.includes("key-leak-0002"), "error text must not leak parser output or file content")
+  const logged = readLog().find((l) => l.event === "request_error" && l.providerID === id && l.scope === "resolve")
+  assert.ok(logged && !JSON.stringify(logged).includes("key-leak-0002"))
+})
+
+test("unreadable pool file (path is a directory): fail-fast says unreadable with the errno code", async () => {
+  const id = "zai-max-unreadable"
+  mkdirSync(pathOf(id))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /is unreadable \(EISDIR/)
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("invalid-shape pool file: fail-fast says invalid shape", async () => {
+  const id = "zai-max-badshape"
+  writeRawPool(id, '{"accounts":"nope"}')
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /has an invalid shape/)
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("pool whose entries all lack a usable apiKey: fail-fast says N entries but none usable", async () => {
+  const id = "zai-max-alldropped"
+  writeRawPool(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b", apiKey: "" }, { label: "c", apiKey: 7 }] }))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /has 3 entries but none has a usable apiKey/)
+  assert.doesNotMatch(message, /missing or empty/)
+  const dropped = readLog().find((l) => l.event === "pool_entries_dropped" && l.providerID === id)
+  assert.ok(dropped, "the dropped entries must be logged")
+  assert.deepEqual(dropped.droppedIndices, [0, 1, 2])
+})
+
+test("a genuinely empty accounts list keeps the 'missing or empty' text", async () => {
+  const id = "zai-max-emptylist"
+  writeRawPool(id, '{"accounts":[]}')
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /is missing or empty/)
 })
 
 // --- 401/403 disable + rotation ---

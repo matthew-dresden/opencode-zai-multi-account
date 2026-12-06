@@ -187,6 +187,7 @@ test("watchPool handles a missing directory (no pool provisioned yet) without th
   process.env.ZAI_ACCOUNTS_DIR = join(work, "does-not-exist")
   assert.doesNotThrow(() => watchPool("zai-max-pool-nowhere"))
   process.env.ZAI_ACCOUNTS_DIR = work
+  assert.equal(watchFailures("zai-max-pool-nowhere").length, 0, "the documented not-provisioned case stays quiet")
 })
 
 // --- discovery ---
@@ -207,6 +208,7 @@ test("discoverPoolProviders on a missing directory returns []", () => {
   process.env.ZAI_ACCOUNTS_DIR = join(work, "never-created")
   assert.deepEqual(discoverPoolProviders("zai-max-"), [])
   process.env.ZAI_ACCOUNTS_DIR = work
+  assert.equal(readLog().filter((l) => l.event === "pool_discovery_failed" && l.dir === join(work, "never-created")).length, 0, "ENOENT stays quiet")
 })
 
 // --- path derivation ---
@@ -234,16 +236,257 @@ test("pool state is isolated per provider: cooldowns and disables in one never t
   assert.equal(b.active, 0)
 })
 
-test("malformed pool JSON: loud request_error line and empty pool (fail-fast at use)", () => {
-  const id = "zai-max-pool-broken"
+// --- load-failure classification (corrupt / unreadable / invalid-shape) ---
+
+function rawLogLinesFor(id) {
+  try {
+    return readFileSync(LOG, "utf-8").split("\n").filter((l) => l.includes(`"providerID":"${id}"`))
+  } catch {
+    return []
+  }
+}
+
+function writeRaw(id, text) {
   const path = poolPath(id)
-  writeFileSync(path, "{not json")
+  writeFileSync(path, text)
   chmodSync(path, 0o600)
   utimesSync(path, new Date(), new Date(Date.now() + 90000))
+}
+
+function poolLoadFailureLog(id) {
+  return readLog().find((l) => l.event === "request_error" && l.scope === "pool_load" && l.providerID === id)
+}
+
+test("corrupt pool JSON: classified corrupt, empty pool, and the log never carries the parser message or file content", () => {
+  const id = "zai-max-pool-broken"
+  const bad = "key-leak-0001 is not json"
+  let parserMessage
+  try {
+    JSON.parse(bad)
+  } catch (err) {
+    parserMessage = err.message
+  }
+  assert.ok(parserMessage, "the fixture must be invalid JSON")
+  writeRaw(id, bad)
   const pool = loadPool(id, { force: true })
   assert.deepEqual(pool.accounts, [])
-  const line = readLog().find((l) => l.event === "request_error" && l.scope === "pool_load" && l.providerID === id)
+  assert.equal(pool.loadFailure?.kind, "corrupt")
+  assert.equal(pool.loadFailure?.detail, "not valid JSON")
+  const line = poolLoadFailureLog(id)
   assert.ok(line, `pool_load failure must be logged, saw: ${JSON.stringify(readLog().map((l) => l.event))}`)
+  assert.equal(line.cause, "corrupt")
+  assert.equal(line.path, poolPath(id))
+  assert.equal("error" in line, false, "the raw parser message field must be gone from the log line")
+  const text = rawLogLinesFor(id).join("\n")
+  assert.ok(!text.includes(parserMessage), `log leaked the JSON.parse message: ${parserMessage}`)
+  assert.ok(!text.includes("key-leak-0001"), "log leaked file content")
+})
+
+test("unreadable pool (path is a directory, EISDIR): classified unreadable with the errno code", () => {
+  const id = "zai-max-pool-eisdir"
+  mkdirSync(poolPath(id))
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts, [])
+  assert.equal(pool.loadFailure?.kind, "unreadable")
+  assert.equal(pool.loadFailure?.code, "EISDIR")
+  assert.match(pool.loadFailure?.detail, /EISDIR/)
+  const line = poolLoadFailureLog(id)
+  assert.ok(line, "pool_load failure must be logged")
+  assert.equal(line.cause, "unreadable")
+  assert.equal(line.code, "EISDIR")
+})
+
+test("a stat failure other than ENOENT (ENOTDIR) is unreadable, not 'file missing'", () => {
+  const id = "zai-max-pool-enotdir"
+  const blocker = join(work, "not-a-dir")
+  writeFileSync(blocker, "x")
+  process.env.ZAI_ACCOUNTS_DIR = blocker
+  try {
+    const pool = loadPool(id, { force: true })
+    assert.deepEqual(pool.accounts, [])
+    assert.equal(pool.loadFailure?.kind, "unreadable")
+    assert.equal(pool.loadFailure?.code, "ENOTDIR")
+    const line = poolLoadFailureLog(id)
+    assert.ok(line, "stat failure must be logged")
+    assert.equal(line.cause, "unreadable")
+    assert.equal(line.code, "ENOTDIR")
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+})
+
+for (const [name, text] of [
+  ["accounts is not an array", '{"accounts":"nope"}'],
+  ["no accounts key", '{"keys":[]}'],
+  ["scalar", "42"],
+  ["null", "null"],
+]) {
+  test(`invalid-shape pool (${name}): classified invalid-shape and logged`, () => {
+    const id = `zai-max-pool-shape-${name.replace(/[^a-z]/g, "")}`
+    writeRaw(id, text)
+    const pool = loadPool(id, { force: true })
+    assert.deepEqual(pool.accounts, [])
+    assert.equal(pool.loadFailure?.kind, "invalid-shape")
+    assert.match(pool.loadFailure?.detail, /accounts/)
+    const line = poolLoadFailureLog(id)
+    assert.ok(line, "invalid shape must be logged, not silent")
+    assert.equal(line.cause, "invalid-shape")
+  })
+}
+
+test("an empty accounts array is a valid shape: no load failure (genuinely empty)", () => {
+  const id = "zai-max-pool-emptylist"
+  writeRaw(id, '{"accounts":[]}')
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.loadFailure, null)
+  assert.equal(poolLoadFailureLog(id), undefined)
+})
+
+test("loadFailure is null for a missing file and reset on every load once the file is fixed", () => {
+  const id = "zai-max-pool-heal"
+  assert.equal(loadPool(id, { force: true }).loadFailure, null, "missing file is not a load failure")
+  writeRaw(id, "{not json")
+  assert.equal(loadPool(id, { force: true }).loadFailure?.kind, "corrupt")
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-heal-0001" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.loadFailure, null)
+  assert.equal(pool.accounts.length, 1)
+  rmSync(poolPath(id))
+  assert.equal(loadPool(id, { force: true }).loadFailure, null)
+})
+
+// --- dropped entries are observable ---
+
+function droppedEvents(id) {
+  return readLog().filter((l) => l.event === "pool_entries_dropped" && l.providerID === id)
+}
+
+test("entries without a usable apiKey are dropped loudly: exact indices, count, reason, no key material", () => {
+  const id = "zai-max-pool-drop"
+  writeRaw(
+    id,
+    JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-ok-0001" }, { label: "empty", apiKey: "" }, { label: "wrong", apiKey: 42 }, null, { label: "no-key" }] }),
+  )
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ok-0001"])
+  const events = droppedEvents(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].droppedCount, 4)
+  assert.deepEqual(events[0].droppedIndices, [1, 2, 3, 4])
+  assert.equal(events[0].reason, "missing-or-empty-string-apiKey")
+  assert.equal(events[0].path, poolPath(id))
+  assert.ok(!JSON.stringify(events[0]).includes("key-ok-0001"), "dropped event must carry no key material")
+
+  loadPool(id, { force: true })
+  assert.equal(droppedEvents(id).length, 2, "the event fires on every load where entries were dropped")
+})
+
+test("no pool_entries_dropped event when every entry is usable", () => {
+  const id = "zai-max-pool-nodrop"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-nd-0001" }, { apiKey: "key-nd-0002" }] }))
+  loadPool(id, { force: true })
+  assert.equal(droppedEvents(id).length, 0)
+})
+
+test("a pool whose every entry is dropped is an empty pool and logs the dropped indices", () => {
+  const id = "zai-max-pool-alldrop"
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b", apiKey: "" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts, [])
+  assert.equal(pool.loadFailure, null, "valid shape is not a load failure")
+  const events = droppedEvents(id)
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0].droppedIndices, [0, 1])
+})
+
+// --- watcher setup failures ---
+
+function watchFailures(id) {
+  return readLog().filter((l) => l.event === "pool_watch_failed" && l.providerID === id)
+}
+
+function failingWatch(code, message) {
+  return () => {
+    throw Object.assign(new Error(message), { code })
+  }
+}
+
+test("watchPool: a non-ENOENT watcher failure is logged loudly once per provider+code", () => {
+  const id = "zai-max-watch-emfile"
+  const watchFn = failingWatch("EMFILE", "too many open files, watch")
+  assert.doesNotThrow(() => watchPool(id, { watchFn }))
+  watchPool(id, { watchFn })
+  watchPool(id, { watchFn })
+  const events = watchFailures(id)
+  assert.equal(events.length, 1, "memoized: not logged on every request")
+  assert.equal(events[0].code, "EMFILE")
+  assert.equal(events[0].dir, work)
+  assert.match(events[0].error, /too many open files/)
+  assert.match(events[0].remediation, /mtime/)
+  assert.match(events[0].remediation, /fs\.watch/)
+
+  watchPool(id, { watchFn: failingWatch("EACCES", "permission denied, watch") })
+  assert.equal(watchFailures(id).length, 2, "a different code is a different failure and logs again")
+})
+
+test("watchPool: ENOENT (directory not provisioned yet) stays quiet, injected and real", () => {
+  const id = "zai-max-watch-enoent"
+  watchPool(id, { watchFn: failingWatch("ENOENT", "no such file or directory, watch") })
+  process.env.ZAI_ACCOUNTS_DIR = join(work, "does-not-exist")
+  try {
+    watchPool(id)
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+  assert.equal(watchFailures(id).length, 0)
+})
+
+test("disposeWatchers clears the watch-failure memo so the next setup logs again", () => {
+  const id = "zai-max-watch-memo"
+  const watchFn = failingWatch("EMFILE", "too many open files, watch")
+  watchPool(id, { watchFn })
+  disposeWatchers()
+  watchPool(id, { watchFn })
+  assert.equal(watchFailures(id).length, 2)
+})
+
+test("disposeWatchers logs a close failure and still closes every other watcher", () => {
+  const closed = []
+  const fakeWatch = (name, closeBehavior) => () => ({
+    unref() {},
+    close() {
+      closeBehavior(name)
+    },
+  })
+  watchPool("zai-max-close-bad", {
+    watchFn: fakeWatch("bad", () => {
+      throw new Error("close exploded")
+    }),
+  })
+  watchPool("zai-max-close-good", { watchFn: fakeWatch("good", (n) => closed.push(n)) })
+  assert.doesNotThrow(() => disposeWatchers())
+  assert.deepEqual(closed, ["good"], "the watcher after the failing one must still be closed")
+  const line = readLog().find((l) => l.event === "pool_watcher_close_failed" && l.providerID === "zai-max-close-bad")
+  assert.ok(line, "close failure must be logged")
+  assert.equal(line.error, "close exploded")
+})
+
+// --- discovery failures ---
+
+test("discoverPoolProviders: a non-ENOENT readdir failure is logged and returns [] (pools still load lazily)", () => {
+  const blocker = join(work, "discovery-blocker")
+  writeFileSync(blocker, "x")
+  process.env.ZAI_ACCOUNTS_DIR = blocker
+  try {
+    assert.deepEqual(discoverPoolProviders("zai-max-"), [])
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+  const line = readLog().find((l) => l.event === "pool_discovery_failed" && l.dir === blocker)
+  assert.ok(line, `discovery failure must be logged, saw: ${JSON.stringify(readLog().map((l) => l.event))}`)
+  assert.equal(line.code, "ENOTDIR")
+  assert.match(line.error, /ENOTDIR/)
+  assert.match(line.note, /lazily/)
 })
 
 test("teardown removes temp work dir", () => {
