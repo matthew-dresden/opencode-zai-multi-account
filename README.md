@@ -214,7 +214,12 @@ number greater than 0. Anything else - non-numeric text, `0`, a negative
 number, `Infinity`, `NaN`, or a blank/whitespace-only value (blank counts as
 set, so it is invalid) - throws a `zai-multi-account:` error naming the
 variable, the offending value, and the fix (set a positive number, or unset it
-to use the default). The check runs at plugin load (`setup`), so a bad value
+to use the default). The value is parsed with JavaScript `Number()` syntax, so
+decimal, exponent (`1e3`), hex/binary/octal prefixes (`0x10`, `0b101`, `0o17`)
+and surrounding whitespace are accepted, while unit suffixes (`5ms`), thousands
+separators (`1,000`, `1_000`) and trailing text are rejected, and the error
+echoes the JSON-quoted value cut at 64 characters followed by `...(truncated)`.
+The check runs at plugin load (`setup`), so a bad value
 fails the load before any request; a value retuned to an invalid one at runtime
 fails at the next use (the auth path throws, the guarded retry/response hooks
 log it and leave the host default in place).
