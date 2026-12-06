@@ -13,6 +13,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { withEnv } from "./helpers/env.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-plugin-test-"))
 const LOG = join(work, "plugin.log")
@@ -564,42 +565,34 @@ test("log lines mask keys to first4/last4 and never carry full key material", as
 
 test("runtime retune to an invalid knob fails the auth path loudly and is logged", async () => {
   writePool("zai-max-retune-auth", [{ label: "r1", type: "plan", apiKey: "retune-key-alpha-1" }])
-  const prevCooldown = process.env.ZAI_ROTATE_COOLDOWN_MS
-  const prevCap = process.env.ZAI_QUOTA_WAIT_MAX_MS
-  try {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "1000" // long enough that the key is still cooling on the next request
+  // 1000ms: long enough that the key is still cooling on the next request
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "1000" }, async () => {
     const first = reqEvent("zai-max-retune-auth")
     await hooks.get("http.request").cb(first)
     await hooks.get("http.response").cb(resEvent(first, 429)) // the only key now cools down
 
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = "not-a-number"
-    await assert.rejects(
-      () => hooks.get("http.request").cb(reqEvent("zai-max-retune-auth")),
-      (err) => /^zai-multi-account: /.test(err.message) && err.message.includes("ZAI_QUOTA_WAIT_MAX_MS") && err.message.includes('"not-a-number"'),
+    await withEnv({ ZAI_QUOTA_WAIT_MAX_MS: "not-a-number" }, () =>
+      assert.rejects(
+        () => hooks.get("http.request").cb(reqEvent("zai-max-retune-auth")),
+        (err) => /^zai-multi-account: /.test(err.message) && err.message.includes("ZAI_QUOTA_WAIT_MAX_MS") && err.message.includes('"not-a-number"'),
+      ),
     )
     const logged = readLog().filter((l) => l.event === "request_error" && l.scope === "resolve" && l.providerID === "zai-max-retune-auth").pop()
     assert.ok(logged, "the auth-path failure must be logged")
     assert.match(logged.error, /ZAI_QUOTA_WAIT_MAX_MS/)
-  } finally {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = prevCooldown
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = prevCap
-  }
+  })
 })
 
 test("runtime retune to an invalid knob inside the guarded retry hook is logged, never silent", async () => {
   writePool("zai-max-retune-retry", [{ label: "r1", type: "plan", apiKey: "retune-key-beta-02" }])
-  const prevCap = process.env.ZAI_QUOTA_WAIT_MAX_MS
-  try {
-    const event = reqEvent("zai-max-retune-retry")
-    await hooks.get("http.request").cb(event)
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = "-1"
+  const event = reqEvent("zai-max-retune-retry")
+  await hooks.get("http.request").cb(event)
+  await withEnv({ ZAI_QUOTA_WAIT_MAX_MS: "-1" }, async () => {
     const retry = retryEvent(event, 429, 2)
     await hooks.get("retry").cb(retry)
     assert.equal(retry.decision, undefined, "no decision is made on an invalid knob: the host default applies")
     const failure = readLog().filter((l) => l.event === "hook_non_essential_failure" && l.hook === "retry" && l.providerID === "zai-max-retune-retry").pop()
     assert.ok(failure, "the guarded hook failure must be logged")
     assert.match(failure.error, /ZAI_QUOTA_WAIT_MAX_MS/)
-  } finally {
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = prevCap
-  }
+  })
 })

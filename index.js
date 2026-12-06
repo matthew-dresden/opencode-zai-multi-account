@@ -31,6 +31,11 @@
 //     total attempts <= ZAI_MAX_RETRY_ATTEMPTS; past either bound the retry
 //     decision is { retry: false } with a loud log naming the state and the
 //     next key-usable time
+//   - numeric knob validation: ZAI_QUOTA_WAIT_MAX_MS, ZAI_QUOTA_POLL_MS,
+//     ZAI_MAX_RETRY_ATTEMPTS and ZAI_ROTATE_COOLDOWN_MS are validated at
+//     setup(); an invalid SET value (not a finite number > 0, blank
+//     included) fails the plugin load with a plugin-attributed ConfigError
+//     (an UNSET knob uses its documented default)
 //   - model profile enforcement on the wire body (bundled profiles get the
 //     final word on temperature/thinking/reasoning fields)
 //   - structured JSONL logging of EVERY state transition, provider-tagged,

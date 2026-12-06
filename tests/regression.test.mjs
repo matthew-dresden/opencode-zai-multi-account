@@ -8,6 +8,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { withEnv } from "./helpers/env.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-regression-test-"))
 const LOG = join(work, "regression.log")
@@ -158,25 +159,6 @@ const NUMERIC_KNOBS = [
 ]
 const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc"]
 
-// Runs fn with exactly the given env overrides (null = unset), then restores
-// every touched variable to its prior state so nothing leaks across tests.
-async function withEnv(overrides, fn) {
-  const prev = {}
-  for (const key of Object.keys(overrides)) prev[key] = process.env[key]
-  try {
-    for (const [key, value] of Object.entries(overrides)) {
-      if (value === null) delete process.env[key]
-      else process.env[key] = value
-    }
-    return await fn()
-  } finally {
-    for (const [key, value] of Object.entries(prev)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-  }
-}
-
 const unsetAllKnobs = Object.fromEntries(NUMERIC_KNOBS.map((k) => [k.variable, null]))
 
 test("numeric getters throw a plugin-attributed error naming variable, value, validity and remediation for every invalid value", async () => {
@@ -201,12 +183,19 @@ test("numeric getters throw a plugin-attributed error naming variable, value, va
   }
 })
 
-test("the offending value is bounded in the error message", async () => {
+test("the offending value is bounded: a leading prefix and a truncation marker survive, the rest is cut", async () => {
   const huge = "x".repeat(5000)
   await withEnv({ ZAI_QUOTA_POLL_MS: huge }, () => {
     assert.throws(
       () => config.quotaPollMs(),
-      (err) => err.message.includes("ZAI_QUOTA_POLL_MS") && err.message.length < 500 && !err.message.includes(huge),
+      (err) => {
+        assert.ok(err.message.includes("ZAI_QUOTA_POLL_MS"), `names the variable, got: ${err.message}`)
+        assert.ok(err.message.includes(`"${"x".repeat(10)}`), `keeps the leading chars of the JSON-quoted value, got: ${err.message}`)
+        assert.ok(err.message.includes("...(truncated)"), `marks the truncation, got: ${err.message}`)
+        assert.ok(err.message.length < 500, `bounded length, got ${err.message.length}`)
+        assert.ok(!err.message.includes(huge), "the full value must not be echoed")
+        return true
+      },
     )
   })
 })
