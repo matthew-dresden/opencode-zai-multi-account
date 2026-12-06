@@ -109,6 +109,16 @@ test("inspectPool ignores a non-string label or type ([\"x\"], {length:1}, 7, tr
   assert.deepEqual(inspected.accounts.map((a) => [a.label, a.type]), [["key-1", "plan"], ["key-2", "plan"], ["key-3", "plan"], ["key-4", "plan"]])
 })
 
+test("inspectPool defaults label and type independently: a custom label survives a missing type, a custom type survives a missing label", () => {
+  const { accounts } = inspectPool([{ label: "x", apiKey: "key-i1-0001" }, { type: "max", apiKey: "key-i2-0001" }, { label: "y", type: "lite", apiKey: "key-i3-0001" }, { apiKey: "key-i4-0001" }])
+  assert.deepEqual(accounts, [
+    { label: "x", type: "plan", apiKey: "key-i1-0001" },
+    { label: "key-2", type: "max", apiKey: "key-i2-0001" },
+    { label: "y", type: "lite", apiKey: "key-i3-0001" },
+    { label: "key-4", type: "plan", apiKey: "key-i4-0001" },
+  ])
+})
+
 test("inspectPool accepts a bare array", () => {
   const { accounts } = inspectPool([{ label: "b", apiKey: "key-b-0001" }])
   assert.equal(accounts.length, 1)
@@ -193,7 +203,7 @@ test("loadPool loudly warns when pool perms are looser than 0600, and stays quie
   )
 })
 
-for (const mode of [0o620, 0o602, 0o610, 0o601, 0o660, 0o666, 0o640, 0o604]) {
+for (const mode of [0o620, 0o602, 0o610, 0o601, 0o660, 0o666, 0o640, 0o604, 0o070, 0o044, 0o007]) {
   const shown = `0${mode.toString(8)}`
   test(`loadPool warns for a ${shown} pool with the exact mode string`, () => {
     const id = `zai-max-pool-mode-${shown}`
@@ -214,6 +224,30 @@ for (const mode of [0o600, 0o700, 0o400, 0o500]) {
     chmodSync(poolPath(id), mode)
     loadPool(id, { force: true })
     assert.deepEqual(eventsOf(id, "pool_perms_warning"), [])
+  })
+}
+
+// Special bits (setuid/setgid/sticky) are not part of the logged mode: the
+// audit looks at the rwx bits only. The precondition proves the OS kept the
+// special bit, otherwise the case could not distinguish a masked mode.
+for (const [mode, shownMode, warns] of [
+  [0o4644, "0644", true],
+  [0o2644, "0644", true],
+  [0o1644, "0644", true],
+  [0o4600, null, false],
+  [0o2600, null, false],
+  [0o1600, null, false],
+]) {
+  test(`loadPool audits only the rwx bits of a 0${mode.toString(8)} pool: ${warns ? `warns with mode ${shownMode}` : "owner-only, no warning"}`, () => {
+    const id = `zai-max-pool-special-0${mode.toString(8)}`
+    writePool(id, [{ apiKey: "perm-key-000006" }])
+    chmodSync(poolPath(id), mode)
+    assert.equal(statSync(poolPath(id)).mode & 0o7777, mode, "precondition: this OS kept the special bit on a regular file")
+    loadPool(id, { force: true })
+    const events = eventsOf(id, "pool_perms_warning")
+    if (!warns) return assert.deepEqual(events, [])
+    assert.equal(events.length, 1)
+    assert.equal(events[0].mode, shownMode)
   })
 }
 
@@ -274,6 +308,44 @@ test("a pool whose first load hit a stat failure is announced (plugin_loaded, no
   })
   assert.deepEqual(eventsOf(id, "plugin_loaded"), [{ event: "plugin_loaded", providerID: id, poolSize: 1, path: join(dir, `zai-accounts-${id}.json`) }])
   assert.deepEqual(eventsOf(id, "pool_reloaded"), [])
+})
+
+test("loadPool keeps a custom label with no type, and a custom type with no label, from the file", () => {
+  const id = "zai-max-pool-label-type"
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "only-label", apiKey: "key-lt-0001" }, { type: "max", apiKey: "key-lt-0002" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts, [
+    { label: "only-label", type: "plan", apiKey: "key-lt-0001" },
+    { label: "key-2", type: "max", apiKey: "key-lt-0002" },
+  ])
+})
+
+test("loadPool records entryCount as the number of file entries for a mixed pool (usable and dropped)", () => {
+  const id = "zai-max-pool-mixed-count"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-mx-0001" }, { label: "no-key" }, { apiKey: "key-mx-0002" }, { apiKey: "" }, { apiKey: "key-mx-0003" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.accounts.length, 3)
+  assert.equal(pool.entryCount, 5, "entryCount counts every file entry, not the usable or the dropped ones")
+  assert.deepEqual(eventsOf(id, "pool_entries_dropped").map((e) => e.droppedIndices), [[1, 3]])
+})
+
+test("an unreadable pool with an epoch-0 mtime is not cached: restoring the permissions applies on the next non-forced read", () => {
+  assertNotRoot()
+  const id = "zai-max-pool-eacces-epoch"
+  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-ee-0001" }] }))
+  utimesSync(poolPath(id), new Date(0), new Date(0))
+  try {
+    chmodSync(poolPath(id), 0o000)
+    const pool = loadPool(id)
+    assert.equal(pool.loadFailure?.code, "EACCES")
+    assert.deepEqual(pool.accounts, [])
+    chmodSync(poolPath(id), 0o600) // chmod does not move the mtime, which stays at epoch 0
+    loadPool(id)
+    assert.equal(pool.loadFailure, null, "the failed read was never cached against the epoch mtime")
+    assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ee-0001"])
+  } finally {
+    chmodSync(poolPath(id), 0o600)
+  }
 })
 
 test("loadPool short-circuits on unchanged mtime and re-reads when mtime moves", () => {
@@ -981,6 +1053,8 @@ test("loadPool with announce:false stays quiet on first load but still marks the
   assert.ok(reload, "the second load is a reload")
   assert.equal(reload.poolSize, 1)
   assert.equal(reload.path, poolPath(id))
+  loadPool(id, { force: true, announce: false })
+  assert.equal(reloadCount(id), 2, "announce:false only silences the first announce, never a pool_reloaded")
 })
 
 for (const [label, mode, shown] of [
@@ -1125,6 +1199,27 @@ test("watch events: other files are ignored, a null filename and the pool file r
   }
 })
 
+test("dispose cancels the pending reload of a burst (the second event's timer is the one tracked)", () => {
+  const id = "zai-max-watch-burst-dispose"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-bd-0001" }] }))
+  loadPool(id, { force: true })
+  const { w, watchFn } = capturingWatch()
+  watchPool(id, { watchFn })
+  const file = basename(poolPath(id))
+  const base = reloadCount(id)
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    w.cb("change", file)
+    w.cb("change", file)
+    disposeWatchers()
+    mock.timers.tick(100)
+    assert.equal(reloadCount(id), base, "no reload fires after dispose, however many events preceded it")
+    assert.equal(w.closed, 1)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
 test("watchPool tolerates a watcher without unref(), and a late event after dispose neither throws nor drops its debounced reload", () => {
   const id = "zai-max-watch-nounref"
   let cb
@@ -1143,6 +1238,9 @@ test("watchPool tolerates a watcher without unref(), and a late event after disp
   } finally {
     mock.timers.reset()
   }
+  disposeWatchers()
+  assert.deepEqual(closed, [id, id], "the entry a late event re-registers still holds the watcher, so the next dispose closes it")
+  assert.deepEqual(readLog().filter((l) => l.event === "pool_watcher_close_failed" && l.providerID === id), [])
 })
 
 test("watch debounce is trailing-edge: each event restarts the 50ms window and exactly one reload follows the last event", () => {
@@ -1168,6 +1266,29 @@ test("watch debounce is trailing-edge: each event restarts the 50ms window and e
     mock.timers.reset()
     disposeWatchers()
   }
+})
+
+test("a watch-driven first read of a pool provisioned after startup is announced (plugin_loaded), not logged as a reload", () => {
+  const id = "zai-max-watch-provisioned"
+  const first = loadPool(id, { force: true }) // directory exists, file does not: the file-missing branch never announces
+  assert.equal(first.announced, false)
+  assert.deepEqual(eventsOf(id, "plugin_loaded"), [])
+  const reloadsBefore = reloadCount(id) // the file-missing load logs its own pool_reloaded
+  const { w, watchFn } = capturingWatch()
+  watchPool(id, { watchFn })
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-wp-0001" }, { apiKey: "key-wp-0002" }] }))
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    w.cb("change", basename(poolPath(id)))
+    assert.deepEqual(eventsOf(id, "plugin_loaded"), [], "the reload is debounced")
+    mock.timers.tick(50)
+  } finally {
+    mock.timers.reset()
+    disposeWatchers()
+  }
+  assert.deepEqual(eventsOf(id, "plugin_loaded"), [{ event: "plugin_loaded", providerID: id, poolSize: 2, path: poolPath(id) }])
+  assert.equal(reloadCount(id), reloadsBefore, "the first successful load is the announce, not a pool_reloaded")
+  assert.equal(first.announced, true)
 })
 
 for (const code of ["ENOTDIR", "ENOSPC", "EPERM"]) {
