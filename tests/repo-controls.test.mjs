@@ -139,6 +139,14 @@ describe("CODEOWNERS routes every path, and the guarded baseline paths explicitl
     })
   }
 
+  test("the comments say CODEOWNERS routes review requests and only blocks a merge when branch protection requires Code Owners review", () => {
+    const text = readFileSync(codeownersPath, "utf8").replace(/\n# /g, " ")
+    assert.match(text, /CODEOWNERS routes review requests to the owner/)
+    assert.ok(text.includes("GitHub does not request a review from a pull request's own author"))
+    assert.ok(text.includes('It blocks a merge only when "Require review from Code Owners" is enabled in branch protection'))
+    assert.doesNotMatch(text, /this (file|change) (does not|doesn't) (change|make)/i)
+  })
+
   test("every explicit rule names a path that exists in the repository", () => {
     const missing = parseCodeowners()
       .filter((rule) => rule.pattern !== "*")
@@ -173,8 +181,7 @@ describe("pull request template carries the verdict gate", () => {
 
   test("the stays-draft item says all five verdicts must cover the current head", () => {
     const draftItem = bullet(gate(), /stays draft/i)
-    assert.match(draftItem, /\bdraft\b/i)
-    assert.match(draftItem, /all five/i)
+    assert.match(draftItem, /stays draft until all five judge verdicts/i)
     assert.match(draftItem, /current head/i)
   })
 
@@ -187,10 +194,13 @@ describe("pull request template carries the verdict gate", () => {
   test("the Verdict gate states a merge needs a registered verdict-marker approval plus green required checks, never green CI alone", () => {
     const mergeItem = bullet(gate(), /verdict-marker approval/i)
     assert.notEqual(mergeItem, "")
-    assert.match(mergeItem, /authorized actor/i)
+    assert.match(mergeItem, /verdict-marker approval from an authorized actor/i)
     assert.match(mergeItem, /required checks/i)
     assert.match(mergeItem, /never green CI alone/i)
-    assert.ok(mergeItem.includes("the repository's declared verdict-marker registry"))
+    assert.ok(
+      mergeItem.includes("The registry of markers and authorized actors is declared by the repository owner outside this repository."),
+    )
+    assert.doesNotMatch(mergeItem, /declared verdict-marker registry/i)
   })
 
   for (const label of fillInLabels) {
@@ -235,10 +245,26 @@ describe("README documents the repository controls without overstating them", ()
     assert.ok(readmeSection().includes("tests/repo-controls.test.mjs"))
   })
 
-  test("states the verdict gate is process policy and branch protection enforces only the required status checks", () => {
+  test("states the verdict gate needs a verdict-marker approval, never green CI alone", () => {
     const text = readmeSection()
+    assert.match(text, /verdict-marker approval from an authorized actor/i)
     assert.match(text, /never green CI alone/i)
-    assert.match(text, /Branch protection enforces only the required status checks/)
+  })
+
+  test("makes no exhaustive claim about what branch protection enforces", () => {
+    const text = readmeSection()
+    assert.notEqual(text, "")
+    assert.doesNotMatch(text, /enforces only/i)
+    assert.doesNotMatch(text, /only enforces/i)
+    assert.doesNotMatch(text, /enforces\s+(just|solely)/i)
+  })
+
+  test("says CODEOWNERS routes review requests and GitHub does not request a review from a PR's own author", () => {
+    const text = readmeSection()
+    assert.match(text, /CODEOWNERS routes review requests to the owner/)
+    assert.ok(text.includes("GitHub does not request a review from a pull request's own author"))
+    assert.match(text, /setting configured outside this repository's files/)
+    assert.doesNotMatch(text, /this change (does not|doesn't) make/i)
   })
 
   for (const check of reportedChecks) {
@@ -247,8 +273,12 @@ describe("README documents the repository controls without overstating them", ()
     })
   }
 
-  test("says which checks are required is configured in branch protection settings", () => {
-    assert.match(readmeSection(), /which checks are required is configured in the repository's branch protection \(settings\)/i)
+  test("says which checks are required, and whether a verdict approval is technically enforced, is configured in branch protection settings", () => {
+    assert.ok(
+      readmeSection().includes(
+        "Which checks are required, and whether a verdict approval is technically enforced, is configured in the repository's branch protection settings, not by this repository's files.",
+      ),
+    )
   })
 })
 
@@ -344,10 +374,17 @@ describe("actionlint workflow reports on every pull request and runs a pinned, v
     assert.ok(install, "install step missing")
     assert.match(install, /shell: bash/)
     assert.match(install, /set -euo pipefail/)
-    assert.ok(install.includes(actionlintSha256), "pinned digest missing from install step")
+    assert.ok(
+      install.split("\n").some((line) => line.trim() === `ACTIONLINT_SHA256: ${actionlintSha256}`),
+      "pinned digest missing from install step env",
+    )
     assert.match(install, /ACTIONLINT_VERSION: 1\.7\.12/)
-    assert.match(install, /sha256sum -c -/)
-    assert.ok(install.indexOf("sha256sum -c -") < install.indexOf("tar "), "digest must be verified before extraction")
+    const lines = install.split("\n").map((line) => line.trim())
+    const verifyAt = lines.indexOf('echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c -')
+    assert.notEqual(verifyAt, -1, "sha256 verification line missing, or something is chained after it")
+    const extractAt = lines.findIndex((line) => line.startsWith("tar "))
+    assert.notEqual(extractAt, -1, "extraction step missing")
+    assert.ok(verifyAt < extractAt, "digest must be verified before extraction")
   })
 
   test("the install step downloads from the actionlint releases and does not rely on a checksums file", () => {
