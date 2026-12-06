@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { withEnv } from "./helpers/env.mjs"
 import { assertAttributedOnce } from "./helpers/attribution.mjs"
+import { rejectionOf } from "./helpers/rejection.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-plugin-test-"))
 const LOG = join(work, "plugin.log")
@@ -225,11 +226,7 @@ test("empty pool fails fast: error names provider, pool path, and the SSM comman
 
 test("attribution: the thrown and the logged fail-fast error each carry the plugin prefix exactly once", async () => {
   const event = reqEvent("zai-max-nosuch-attrib")
-  let thrown
-  await assert.rejects(hooks.get("http.request").cb(event), (err) => {
-    thrown = err
-    return true
-  })
+  const thrown = await rejectionOf(hooks.get("http.request").cb(event))
   assertAttributedOnce(thrown.message, "thrown fail-fast error")
   const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-nosuch-attrib" && l.scope === "resolve").pop()
   assert.ok(logged, "the fail-fast must be logged")
@@ -240,11 +237,7 @@ test("attribution: the thrown and the logged fail-fast error each carry the plug
 test("attribution: a malformed key fails the auth path with the prefix exactly once, thrown and logged", async () => {
   writePool("zai-max-badkey", [{ label: "k1", type: "plan", apiKey: "bad\nkey-material-1" }])
   const event = reqEvent("zai-max-badkey")
-  let thrown
-  await assert.rejects(hooks.get("http.request").cb(event), (err) => {
-    thrown = err
-    return true
-  })
+  const thrown = await rejectionOf(hooks.get("http.request").cb(event))
   assert.match(thrown.message, /http\.request auth failed for provider "zai-max-badkey"/)
   assertAttributedOnce(thrown.message, "thrown auth-failure error")
   const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-badkey" && l.scope === "auth").pop()
@@ -289,16 +282,16 @@ test("403 across the whole pool: retry surfaces the error, then the request path
   assert.ok(exhausted, "hold_exhausted(all-keys-disabled) must be logged")
 
   const reissue = reqEvent("zai-max-rot403")
-  await assert.rejects(
-    hooks.get("http.request").cb(reissue),
-    (err) => {
-      assert.match(err.message, /zai-max-rot403/)
-      assert.match(err.message, /all 1 keys are hard-disabled \(401\/403\)/)
-      assert.match(err.message, /aws ssm get-parameter --name \/brimcapitalgroup\/zai-max-rot403\/api-key --with-decryption/)
-      return true
-    },
-  )
+  const thrown = await rejectionOf(hooks.get("http.request").cb(reissue))
+  assertAttributedOnce(thrown.message, "thrown hard-disabled error")
+  assert.match(thrown.message, /zai-max-rot403/)
+  assert.match(thrown.message, /all 1 keys are hard-disabled \(401\/403\)/)
+  assert.match(thrown.message, /aws ssm get-parameter --name \/brimcapitalgroup\/zai-max-rot403\/api-key --with-decryption/)
   assert.equal(reissue.request.headers.get("authorization"), null)
+  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-rot403" && l.scope === "resolve").pop()
+  assert.ok(logged, "the hard-disabled failure must be logged")
+  assertAttributedOnce(logged.error, "logged hard-disabled error")
+  assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
 })
 
 // --- 429 cooldown + Retry-After hold-and-resume ---
@@ -524,11 +517,8 @@ test("budget exhaustion reports each knob's own value in the error and in the ho
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
 
-    let thrown
-    await assert.rejects(hooks.get("http.request").cb(reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")), (err) => {
-      thrown = err
-      return true
-    })
+    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")))
+    assertAttributedOnce(thrown.message, "thrown hold-exhausted error")
     assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 7\); refusing/)
     const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-knobvals").pop()
     assert.ok(logged, "the exhaustion must be logged")
@@ -551,6 +541,88 @@ test("the hold-attempt bound is ZAI_MAX_RETRY_ATTEMPTS: a bound below one attemp
       hooks.get("http.request").cb(reqEvent("zai-max-attemptbound", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptbound-sess")),
       (err) => /held 0ms of the 25ms cap across 1 hold attempts \(max 0\.5\)/.test(err.message),
     )
+  })
+})
+
+test("the hold-attempt boundary is exclusive: a bound of 1 allows exactly one hold, then refuses on the second attempt", async () => {
+  writePool("zai-max-attemptone", [{ label: "o1", apiKey: "attempt-key-beta-2" }])
+  // Cooldown far outlasts the test and the wait cap is small, so the first attempt holds the 25ms cap and the
+  // second attempt is refused. A >= bound would refuse at once with "held 0ms ... across 1 hold attempts".
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "600000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "1" }, async () => {
+    const event = reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")
+    await hooks.get("http.request").cb(event)
+    await hooks.get("http.response").cb(resEvent(event, 429))
+    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")))
+    assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 1\); refusing/)
+    const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-attemptone").pop()
+    assert.equal(logged.holdAttempts, 2)
+    assert.equal(logged.maxAttempts, 1)
+    assert.equal(logged.heldMs, 25)
+  })
+})
+
+// A quota-style 429 on a /coding/ endpoint, then the retry hook. Returns the retry event and the logged decision.
+async function quotaRetry(providerID, sessionID) {
+  const event = reqEvent(providerID, CODING_URL, { model: "glm-5.3-flash", messages: [] }, sessionID)
+  await hooks.get("http.request").cb(event)
+  await hooks.get("http.response").cb(resEvent(event, 429, { "retry-after": "0.03" }))
+  const retry = retryEvent(event, 429, 2)
+  await hooks.get("retry").cb(retry)
+  const decided = readLog().filter((l) => l.providerID === providerID && l.sessionID === sessionID && (l.event === "hold_resume" || l.event === "quota_429_no_hold")).pop()
+  return { retry, decided }
+}
+
+test("ZAI_QUOTA_WAIT_DISABLED=1 turns the quota hold off (host default applies); unset keeps it on", async () => {
+  writePool("zai-max-qwoff", [{ label: "q1", apiKey: "qwoff-key-alpha-01" }])
+  await withEnv({ ZAI_QUOTA_WAIT_DISABLED: "1" }, async () => {
+    const { retry, decided } = await quotaRetry("zai-max-qwoff", "qwoff-sess")
+    assert.equal(retry.decision, undefined, "disabled: no hold decision, the host default retry policy applies")
+    assert.equal(decided.event, "quota_429_no_hold")
+    assert.equal(decided.reason, "quota-wait-disabled")
+  })
+  writePool("zai-max-qwon", [{ label: "q1", apiKey: "qwon-key-alpha-001" }])
+  await withEnv({ ZAI_QUOTA_WAIT_DISABLED: null }, async () => {
+    const { retry, decided } = await quotaRetry("zai-max-qwon", "qwon-sess")
+    assert.deepEqual(retry.decision, { retry: true, delay: 30 }, "unset: the server-derived hold is the decision")
+    assert.equal(decided.event, "hold_resume")
+    assert.equal(decided.reason, "quota-hold")
+  })
+})
+
+test("only the exact value 1 disables the quota hold: 0 and true keep it on", async () => {
+  for (const value of ["0", "true"]) {
+    const providerID = `zai-max-qwval${value}`
+    writePool(providerID, [{ label: "q1", apiKey: "qwval-key-alpha-01" }])
+    await withEnv({ ZAI_QUOTA_WAIT_DISABLED: value }, async () => {
+      const { retry } = await quotaRetry(providerID, `qwval-${value}-sess`)
+      assert.deepEqual(retry.decision, { retry: true, delay: 30 }, `ZAI_QUOTA_WAIT_DISABLED=${value} must not disable the hold`)
+    })
+  }
+})
+
+test("request resolution: a usable active key logs neither a rotation nor a hold; a cooled one logs exactly one rotation from/to", async () => {
+  writePool("zai-max-resolvelog", [{ label: "a", apiKey: "resolve-key-alpha-1" }, { label: "b", apiKey: "resolve-key-beta-02" }])
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "600000" }, async () => {
+    const own = (events) => readLog().filter((l) => l.providerID === "zai-max-resolvelog" && events.includes(l.event))
+    const first = reqEvent("zai-max-resolvelog")
+    await hooks.get("http.request").cb(first)
+    assert.equal(first.request.headers.get("authorization"), "Bearer resolve-key-alpha-1")
+    assert.deepEqual(own(["key_rotated", "hold_resume"]), [], "the fast path logs no rotation and no hold resume")
+
+    await hooks.get("http.response").cb(resEvent(first, 429))
+    const second = reqEvent("zai-max-resolvelog")
+    await hooks.get("http.request").cb(second)
+    assert.equal(second.request.headers.get("authorization"), "Bearer resolve-key-beta-02")
+    const rotated = own(["key_rotated"])
+    assert.equal(rotated.length, 1)
+    assert.equal(rotated[0].from, 0)
+    assert.equal(rotated[0].to, 1)
+    assert.equal(rotated[0].reason, "active-key-unusable")
+    assert.deepEqual(own(["hold_resume"]), [], "a rotation to a usable key is not a hold")
+
+    const third = reqEvent("zai-max-resolvelog")
+    await hooks.get("http.request").cb(third)
+    assert.equal(own(["key_rotated"]).length, 1, "the same active key again: no further rotation is logged")
   })
 })
 
@@ -654,8 +726,9 @@ test("log lines mask keys to first4/last4 and never carry full key material", as
 
 test("runtime retune to an invalid knob fails the auth path loudly and is logged", async () => {
   writePool("zai-max-retune-auth", [{ label: "r1", type: "plan", apiKey: "retune-key-alpha-1" }])
-  // 1000ms: long enough that the key is still cooling on the next request
-  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "1000" }, async () => {
+  // A cooldown far longer than the test: the key is still cooling on the next request, and the invalid
+  // knob is read before any hold starts, so nothing waits on it.
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "600000" }, async () => {
     const first = reqEvent("zai-max-retune-auth")
     await hooks.get("http.request").cb(first)
     await hooks.get("http.response").cb(resEvent(first, 429)) // the only key now cools down

@@ -169,7 +169,8 @@ const NUMERIC_KNOBS = [
   { variable: "ZAI_MAX_RETRY_ATTEMPTS", getter: "maxRetryAttempts", dflt: 24 },
   { variable: "ZAI_ROTATE_COOLDOWN_MS", getter: "cooldownMs", dflt: 60000 },
 ]
-const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc"]
+// Unit-suffixed, comma-separated and trailing-garbage values are invalid: only a bare JavaScript number is accepted.
+const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc", "5ms", "30 s", "1,000", "1_000", "1 000", "5 apples", "1e999"]
 
 // A config failure must be the typed, named ConfigError (not a bare Error)
 // so callers and logs can tell it apart.
@@ -295,6 +296,32 @@ test("valid numeric env is honored, including fractional and fleet-sized values"
       assert.equal(config.maxRetryAttempts(), 2400)
     },
   )
+})
+
+// The accepted grammar is JavaScript Number() syntax (not "digits only"): exponent and hex forms are
+// accepted exactly as the pre-validation num() helper accepted them, and any magnitude that is a finite
+// number > 0 is valid - there is no upper or lower bound beyond that.
+const ACCEPTED_NUMBER_TEXT = [
+  { text: "1e300", value: 1e300 },
+  { text: "1e-9", value: 1e-9 },
+  { text: "5e-324", value: Number.MIN_VALUE },
+  { text: "1.7976931348623157e308", value: Number.MAX_VALUE },
+  { text: "1e3", value: 1000 },
+  { text: "0x10", value: 16 },
+  { text: "0b101", value: 5 },
+  { text: "0o17", value: 15 },
+  { text: " 42 ", value: 42 },
+]
+
+test("the accepted grammar is JavaScript Number() syntax: huge, tiny, exponent and hex values are valid for every knob", async () => {
+  for (const { variable, getter } of NUMERIC_KNOBS) {
+    for (const { text, value } of ACCEPTED_NUMBER_TEXT) {
+      await withEnv({ ...unsetAllKnobs, [variable]: text }, () => {
+        assert.equal(config[getter](), value, `${variable}=${JSON.stringify(text)}`)
+        assert.doesNotThrow(() => config.validateConfig(), `validateConfig with ${variable}=${JSON.stringify(text)}`)
+      })
+    }
+  }
 })
 
 test("validateConfig passes with all numeric env unset and with all valid", async () => {
