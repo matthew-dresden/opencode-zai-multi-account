@@ -14,7 +14,7 @@ const LOG = join(work, "pool.log")
 process.env.ZAI_ACCOUNTS_DIR = work
 process.env.ZAI_MULTI_ACCOUNT_LOG = LOG
 
-const { parsePool, getPool, loadPool, watchPool, disposeWatchers, discoverPoolProviders, pathOf } = await import("../src/pool.js")
+const { inspectPool, getPool, loadPool, poolUnusableDetail, watchPool, disposeWatchers, discoverPoolProviders, pathOf } = await import("../src/pool.js")
 const { cooldown, disable } = await import("../src/rotation.js")
 const { poolPath, ssmCommand } = await import("../src/config.js")
 
@@ -36,33 +36,41 @@ after(() => {
   disposeWatchers()
 })
 
-// --- parsePool shape ---
+// --- inspectPool shape ---
 
-test("parsePool accepts the documented {accounts:[...]} envelope and keeps labeled entries", () => {
-  const parsed = parsePool({ accounts: [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }] })
-  assert.deepEqual(parsed, [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }])
+test("inspectPool accepts the documented {accounts:[...]} envelope and keeps labeled entries", () => {
+  const inspected = inspectPool({ accounts: [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }] })
+  assert.equal(inspected.shapeValid, true)
+  assert.equal(inspected.entryCount, 1)
+  assert.deepEqual(inspected.accounts, [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }])
+  assert.deepEqual(inspected.droppedIndices, [])
 })
 
-test("parsePool accepts a bare array", () => {
-  const parsed = parsePool([{ label: "b", apiKey: "key-b-0001" }])
-  assert.equal(parsed.length, 1)
-  assert.equal(parsed[0].apiKey, "key-b-0001")
+test("inspectPool accepts a bare array", () => {
+  const { accounts } = inspectPool([{ label: "b", apiKey: "key-b-0001" }])
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].apiKey, "key-b-0001")
 })
 
-test("parsePool drops entries without non-empty string apiKey material", () => {
-  const parsed = parsePool({
+test("inspectPool drops entries without non-empty string apiKey material and reports their indices", () => {
+  const inspected = inspectPool({
     accounts: [{ label: "ok", apiKey: "key-ok-0001" }, { label: "empty", apiKey: "" }, { label: "wrong", apiKey: 42 }, null, { label: "no-key" }],
   })
-  assert.deepEqual(parsed.map((a) => a.apiKey), ["key-ok-0001"])
+  assert.deepEqual(inspected.accounts.map((a) => a.apiKey), ["key-ok-0001"])
+  assert.deepEqual(inspected.droppedIndices, [1, 2, 3, 4])
+  assert.equal(inspected.entryCount, 5)
 })
 
-test("parsePool defaults missing label/type and returns [] for junk shapes", () => {
-  const parsed = parsePool([{ apiKey: "key-c-0001" }])
-  assert.equal(parsed[0].label, "key-1")
-  assert.equal(parsed[0].type, "plan")
-  assert.deepEqual(parsePool("nope"), [])
-  assert.deepEqual(parsePool(null), [])
-  assert.deepEqual(parsePool({ accounts: "nope" }), [])
+test("inspectPool defaults missing label/type and flags junk shapes invalid with no accounts", () => {
+  const { accounts } = inspectPool([{ apiKey: "key-c-0001" }])
+  assert.equal(accounts[0].label, "key-1")
+  assert.equal(accounts[0].type, "plan")
+  for (const junk of ["nope", null, { accounts: "nope" }]) {
+    const inspected = inspectPool(junk)
+    assert.equal(inspected.shapeValid, false)
+    assert.deepEqual(inspected.accounts, [])
+    assert.deepEqual(inspected.droppedIndices, [])
+  }
 })
 
 // --- loadPool: missing file, first load, announce ---
@@ -239,11 +247,7 @@ test("pool state is isolated per provider: cooldowns and disables in one never t
 // --- load-failure classification (corrupt / unreadable / invalid-shape) ---
 
 function rawLogLinesFor(id) {
-  try {
-    return readFileSync(LOG, "utf-8").split("\n").filter((l) => l.includes(`"providerID":"${id}"`))
-  } catch {
-    return []
-  }
+  return readFileSync(LOG, "utf-8").split("\n").filter((l) => l.includes(`"providerID":"${id}"`))
 }
 
 function writeRaw(id, text) {
@@ -277,7 +281,9 @@ test("corrupt pool JSON: classified corrupt, empty pool, and the log never carri
   assert.equal(line.cause, "corrupt")
   assert.equal(line.path, poolPath(id))
   assert.equal("error" in line, false, "the raw parser message field must be gone from the log line")
-  const text = rawLogLinesFor(id).join("\n")
+  const lines = rawLogLinesFor(id)
+  assert.ok(lines.length > 0, "the leak check is vacuous without this provider's log lines")
+  const text = lines.join("\n")
   assert.ok(!text.includes(parserMessage), `log leaked the JSON.parse message: ${parserMessage}`)
   assert.ok(!text.includes("key-leak-0001"), "log leaked file content")
 })
@@ -355,6 +361,89 @@ test("loadFailure is null for a missing file and reset on every load once the fi
   assert.equal(loadPool(id, { force: true }).loadFailure, null)
 })
 
+test("the missing-file branch resets a corrupt classification: no loadFailure, 'missing or empty'", () => {
+  const id = "zai-max-pool-reset-corrupt"
+  writeRaw(id, "{not json")
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.loadFailure?.kind, "corrupt")
+  rmSync(poolPath(id))
+  loadPool(id, { force: true })
+  assert.equal(pool.loadFailure, null)
+  assert.equal(poolUnusableDetail(pool), "is missing or empty")
+})
+
+test("the missing-file branch resets entryCount from a dropped-entries pool", () => {
+  const id = "zai-max-pool-reset-entries"
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.entryCount, 2)
+  assert.match(poolUnusableDetail(pool), /has 2 entries but none has a usable apiKey/)
+  rmSync(poolPath(id))
+  loadPool(id, { force: true })
+  assert.equal(pool.entryCount, 0)
+  assert.equal(poolUnusableDetail(pool), "is missing or empty")
+})
+
+test("a non-ENOENT stat failure on a LOADED pool clears accounts and mtime and classifies unreadable", () => {
+  const id = "zai-max-pool-loaded-enotdir"
+  const sub = join(work, "loaded-enotdir")
+  mkdirSync(sub)
+  process.env.ZAI_ACCOUNTS_DIR = sub
+  try {
+    writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-ld-0001" }] }))
+    const pool = loadPool(id, { force: true })
+    assert.equal(pool.accounts.length, 1)
+    assert.ok(pool.mtimeMs > 0)
+    rmSync(sub, { recursive: true })
+    writeFileSync(sub, "now a file")
+    loadPool(id)
+    assert.deepEqual(pool.accounts, [])
+    assert.equal(pool.mtimeMs, 0)
+    assert.equal(pool.loadFailure?.kind, "unreadable")
+    assert.equal(pool.loadFailure?.code, "ENOTDIR")
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+})
+
+// --- read failures are retried; parse failures stay cached against the mtime ---
+
+test("a read failure (EACCES) is not cached against the mtime: fixing permissions applies on the next read", () => {
+  assert.notEqual(process.getuid(), 0, "precondition: root reads through chmod 000, so this test cannot prove anything as root")
+  const id = "zai-max-pool-eacces"
+  const T = Date.now() + 120000
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "ok", apiKey: "key-ea-0001" }] }))
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  chmodSync(poolPath(id), 0o000)
+  const pool = loadPool(id)
+  assert.deepEqual(pool.accounts, [])
+  assert.equal(pool.loadFailure?.kind, "unreadable")
+  assert.equal(pool.loadFailure?.code, "EACCES")
+  assert.equal(pool.mtimeMs, 0, "an unreadable file must not be cached against its mtime")
+
+  chmodSync(poolPath(id), 0o600) // chmod does not move the mtime
+  loadPool(id)
+  assert.equal(pool.loadFailure, null)
+  assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-ea-0001"])
+})
+
+test("a corrupt file stays cached against its mtime (no re-read until it changes)", () => {
+  const id = "zai-max-pool-corrupt-cached"
+  const T = Date.now() + 150000
+  writeRaw(id, "{not json")
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  const pool = loadPool(id)
+  assert.equal(pool.loadFailure?.kind, "corrupt")
+  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-cc-0001" }] }))
+  utimesSync(poolPath(id), new Date(T), new Date(T))
+  loadPool(id)
+  assert.equal(pool.loadFailure?.kind, "corrupt", "unchanged mtime short-circuits the re-read")
+  utimesSync(poolPath(id), new Date(T + 5000), new Date(T + 5000))
+  loadPool(id)
+  assert.equal(pool.loadFailure, null)
+  assert.equal(pool.accounts.length, 1)
+})
+
 // --- dropped entries are observable ---
 
 function droppedEvents(id) {
@@ -427,6 +516,24 @@ test("watchPool: a non-ENOENT watcher failure is logged loudly once per provider
 
   watchPool(id, { watchFn: failingWatch("EACCES", "permission denied, watch") })
   assert.equal(watchFailures(id).length, 2, "a different code is a different failure and logs again")
+
+  const other = "zai-max-watch-emfile-other"
+  watchPool(other, { watchFn })
+  assert.equal(watchFailures(other).length, 1, "the memo is per provider: the same code on another provider logs independently")
+  assert.equal(watchFailures(id).length, 2)
+})
+
+test("watchPool: an error without a code is logged with code UNKNOWN", () => {
+  const id = "zai-max-watch-nocode"
+  watchPool(id, {
+    watchFn: () => {
+      throw new Error("boom without errno")
+    },
+  })
+  const events = watchFailures(id)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].code, "UNKNOWN")
+  assert.equal(events[0].error, "boom without errno")
 })
 
 test("watchPool: ENOENT (directory not provisioned yet) stays quiet, injected and real", () => {
@@ -487,6 +594,23 @@ test("discoverPoolProviders: a non-ENOENT readdir failure is logged and returns 
   assert.equal(line.code, "ENOTDIR")
   assert.match(line.error, /ENOTDIR/)
   assert.match(line.note, /lazily/)
+})
+
+test("discoverPoolProviders: an error without a code is logged with code UNKNOWN (injected readdir)", () => {
+  const dir = join(work, "discovery-nocode")
+  process.env.ZAI_ACCOUNTS_DIR = dir
+  try {
+    const readdirFn = () => {
+      throw new Error("readdir boom")
+    }
+    assert.deepEqual(discoverPoolProviders("zai-max-", { readdirFn }), [])
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+  const line = readLog().find((l) => l.event === "pool_discovery_failed" && l.dir === dir)
+  assert.ok(line, "discovery failure must be logged")
+  assert.equal(line.code, "UNKNOWN")
+  assert.equal(line.error, "readdir boom")
 })
 
 test("teardown removes temp work dir", () => {

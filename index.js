@@ -8,7 +8,9 @@
 //     chmod 600; ZAI_ACCOUNTS_DIR overrides the base dir), reloaded
 //     event-driven via fs.watch plus an mtime re-check on every read - no
 //     periodic timers
-//   - fail-fast on missing/empty/exhausted pools: a request to any
+//   - fail-fast on an unusable pool, naming the real cause: missing/empty,
+//     unreadable, corrupt, invalid shape, no entry with a usable apiKey, all
+//     keys hard-disabled, or hold budget exhausted. A request to any
 //     zai-max-* provider without a usable key raises a plugin-attributed
 //     error naming the provider, the expected pool path, and the SSM
 //     remediation command (this REPLACES the v1 empty-pool fail-soft

@@ -32,6 +32,12 @@ export function errText(err) {
   return err?.message || String(err)
 }
 
+// The errno-style code of a failure, or "UNKNOWN" for an error that carries
+// none (so a log line always names a code).
+export function errCode(err) {
+  return err?.code ?? "UNKNOWN"
+}
+
 // The /coding/ gate: quota hold-and-resume applies only to the subscription
 // endpoint family (same gate as v1), so a 429 from any other endpoint
 // surfaces to the host default.

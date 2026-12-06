@@ -260,8 +260,13 @@ test("corrupt pool file: fail-fast says corrupt (never 'missing or empty') and l
   assert.match(message, /is corrupt \(not valid JSON\); fix or re-derive it/)
   assert.doesNotMatch(message, /missing or empty/)
   assert.ok(!message.includes(parserMessage) && !message.includes("key-leak-0002"), "error text must not leak parser output or file content")
+  const PARSER_FRAGMENTS = /Unexpected token|position \d+|in JSON/
+  assert.doesNotMatch(message, PARSER_FRAGMENTS)
   const logged = readLog().find((l) => l.event === "request_error" && l.providerID === id && l.scope === "resolve")
-  assert.ok(logged && !JSON.stringify(logged).includes("key-leak-0002"))
+  assert.ok(logged, "the fail-fast must be logged loudly")
+  const serialized = JSON.stringify(logged)
+  assert.ok(!serialized.includes("key-leak-0002"))
+  assert.doesNotMatch(serialized, PARSER_FRAGMENTS)
 })
 
 test("unreadable pool file (path is a directory): fail-fast says unreadable with the errno code", async () => {

@@ -92,7 +92,7 @@ provider, path, and SSM remediation:
 
 | Cause | Detail text after `pool file <path>` |
 | --- | --- |
-| file cannot be read (stat/read failure other than ENOENT, e.g. `EISDIR`, `EACCES`) | `is unreadable (<errno message>); check the path and its permissions` |
+| file cannot be read (a stat failure other than ENOENT, or any read failure, e.g. `EISDIR`, `EACCES`, or `ENOENT` from the read after a successful stat) | `is unreadable (<errno message>); check the path and its permissions` |
 | file is not valid JSON | `is corrupt (not valid JSON); fix or re-derive it` |
 | JSON is neither an array nor an object with an `accounts` array | `has an invalid shape (...); fix or re-derive it` |
 | entries exist but none has a usable `apiKey` | `has N entries but none has a usable apiKey (a non-empty string); fix or re-derive it` |
@@ -149,13 +149,25 @@ Entries without non-empty string `apiKey` material are dropped, and every
 load that drops any logs `pool_entries_dropped` (providerID, path,
 droppedCount, droppedIndices - the zero-based positions in the file - and a
 reason; never key material). A bare JSON array of accounts is also accepted.
-A file that cannot be used at all is classified on load: `unreadable` (stat or
-read failure other than ENOENT; the errno code is logged), `corrupt` (not
-valid JSON), or `invalid-shape`; each logs a `request_error` line with
-`scope: "pool_load"` and a `cause`, and the request then fails fast with the
-matching text above. A missing file is the documented not-provisioned case and
-is not a load failure. Permissions looser than 0600 are logged loudly on every
-load (`pool_perms_warning`).
+A file that cannot be used at all is classified on load:
+
+- `unreadable`: a stat failure other than ENOENT, or any read failure. ENOENT
+  is excused on the stat step only (a file that does not exist is the
+  documented not-provisioned case, not a load failure); an ENOENT from the
+  read itself (file removed between stat and read) is `unreadable` with code
+  `ENOENT`. An unreadable read is **not** cached against the file's mtime
+  (changing permissions does not move it), so the next request retries the
+  read and fixing the permissions takes effect without a restart.
+- `corrupt`: not valid JSON.
+- `invalid-shape`: neither an array nor an object with an `accounts` array.
+  `corrupt` and `invalid-shape` stay cached until the file's mtime moves.
+
+Each logs a `request_error` line with `scope: "pool_load"` and these fields:
+`providerID`, `cause` (the kind above), `code` (the errno code, `unreadable`
+only; `UNKNOWN` when the error carried none), `detail` (the fs message for
+`unreadable`, fixed text otherwise), and `path`. The request then fails fast
+with the matching text above. Permissions looser than 0600 are logged loudly
+on every load (`pool_perms_warning`).
 
 ## Logging
 
@@ -166,14 +178,17 @@ one line per state transition, provider-tagged:
 `key_rotated`, `key_disabled`, `key_cooldown`, `hold_start`, `hold_resume`,
 `hold_exhausted`, `request_error`, plus `correlation_miss`,
 `pool_perms_warning`, `hook_non_essential_failure`, and `body` lines.
-Pool-file trouble is never silent: `pool_entries_dropped` (entries without
-usable key material), `pool_watch_failed` (the fs.watch could not start for a
-reason other than the pool directory not existing yet; logged once per
-provider and code - the mtime re-check on read still applies, but live reload
-is off), `pool_watcher_close_failed` (a watcher failed to close at unload; the
-remaining watchers are still closed), and `pool_discovery_failed` (the pool
-directory could not be listed at startup for a reason other than it not
-existing; pools still load lazily on first request).
+Pool-file trouble is never silent. Fields per event (all carry the provider
+where one applies; none carries key material):
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `request_error` with `scope: "pool_load"` | `providerID`, `cause`, `code`, `detail`, `path` | the pool file could not be used (see Key pool file) |
+| `pool_entries_dropped` | `providerID`, `path`, `droppedCount`, `droppedIndices`, `reason` | entries without usable key material were dropped (`reason` is `missing-or-empty-string-apiKey`; `droppedIndices` are zero-based file positions); logged on every load that drops any |
+| `pool_watch_failed` | `providerID`, `dir`, `code`, `error`, `remediation` | fs.watch could not start for a reason other than the pool directory not existing yet; logged once per provider and code. The mtime re-check on read still applies, but live reload is off |
+| `pool_watcher_close_failed` | `providerID`, `error` | a watcher failed to close at unload; the remaining watchers are still closed |
+| `pool_discovery_failed` | `dir`, `code`, `error`, `note` | the pool directory could not be listed at startup for a reason other than it not existing; pools still load lazily on first request |
+
 Key material appears ONLY masked to its first 4 and last 4 characters
 (`supe...9999`); shorter material is fully masked. Never a full key.
 
