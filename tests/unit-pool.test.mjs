@@ -6,7 +6,7 @@ import { test, after, mock } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 
 const work = mkdtempSync(join(tmpdir(), "zma-pool-test-"))
 const LOG = join(work, "pool.log")
@@ -47,7 +47,18 @@ function writePool(providerID, accounts, mode) {
 
 after(() => {
   disposeWatchers()
+  rmSync(work, { recursive: true, force: true })
 })
+
+// Points the pool directory somewhere for one callback and always restores it.
+function withAccountsDir(dir, fn) {
+  process.env.ZAI_ACCOUNTS_DIR = dir
+  try {
+    return fn()
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+}
 
 // --- inspectPool shape ---
 
@@ -56,6 +67,15 @@ test("inspectPool accepts the documented {accounts:[...]} envelope and keeps lab
   assert.equal(inspected.shapeValid, true)
   assert.equal(inspected.entryCount, 1)
   assert.deepEqual(inspected.accounts, [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }])
+  assert.deepEqual(inspected.droppedIndices, [])
+})
+
+test("inspectPool keeps a custom label and type, and a one-character apiKey is still usable", () => {
+  const inspected = inspectPool([{ label: "team-a", type: "max-plan", apiKey: "k" }, { label: "team-b", type: "lite", apiKey: "kk" }])
+  assert.deepEqual(inspected.accounts, [
+    { label: "team-a", type: "max-plan", apiKey: "k" },
+    { label: "team-b", type: "lite", apiKey: "kk" },
+  ])
   assert.deepEqual(inspected.droppedIndices, [])
 })
 
@@ -217,9 +237,7 @@ test("watchPool reloads the pool when the file changes on disk", async () => {
 })
 
 test("watchPool handles a missing directory (no pool provisioned yet) without throwing", () => {
-  process.env.ZAI_ACCOUNTS_DIR = join(work, "does-not-exist")
-  assert.doesNotThrow(() => watchPool("zai-max-pool-nowhere"))
-  process.env.ZAI_ACCOUNTS_DIR = work
+  withAccountsDir(join(work, "does-not-exist"), () => assert.doesNotThrow(() => watchPool("zai-max-pool-nowhere")))
   assert.equal(watchFailures("zai-max-pool-nowhere").length, 0, "the documented not-provisioned case stays quiet")
 })
 
@@ -227,20 +245,18 @@ test("watchPool handles a missing directory (no pool provisioned yet) without th
 
 test("discoverPoolProviders finds zai-accounts-<provider>.json files and derives provider ids", () => {
   mkdirSync(join(work, "discovery"), { recursive: true })
-  process.env.ZAI_ACCOUNTS_DIR = join(work, "discovery")
-  writePool("zai-max-disc-1", [{ label: "d", apiKey: "disc-key-000001" }])
-  writePool("zai-max-disc-2", [{ label: "d", apiKey: "disc-key-000002" }])
-  writeFileSync(join(work, "discovery", "zai-accounts.json"), "{}") // legacy v1 file: not a v2 pool
-  writeFileSync(join(work, "discovery", "unrelated.json"), "{}")
-  const found = discoverPoolProviders("zai-max-")
+  const found = withAccountsDir(join(work, "discovery"), () => {
+    writePool("zai-max-disc-1", [{ label: "d", apiKey: "disc-key-000001" }])
+    writePool("zai-max-disc-2", [{ label: "d", apiKey: "disc-key-000002" }])
+    writeFileSync(join(work, "discovery", "zai-accounts.json"), "{}") // legacy v1 file: not a v2 pool
+    writeFileSync(join(work, "discovery", "unrelated.json"), "{}")
+    return discoverPoolProviders("zai-max-")
+  })
   assert.deepEqual(found.sort(), ["zai-max-disc-1", "zai-max-disc-2"])
-  process.env.ZAI_ACCOUNTS_DIR = work
 })
 
 test("discoverPoolProviders on a missing directory returns []", () => {
-  process.env.ZAI_ACCOUNTS_DIR = join(work, "never-created")
-  assert.deepEqual(discoverPoolProviders("zai-max-"), [])
-  process.env.ZAI_ACCOUNTS_DIR = work
+  withAccountsDir(join(work, "never-created"), () => assert.deepEqual(discoverPoolProviders("zai-max-"), []))
   assert.equal(readLog().filter((l) => l.event === "pool_discovery_failed" && l.dir === join(work, "never-created")).length, 0, "ENOENT stays quiet")
 })
 
@@ -333,28 +349,54 @@ test("unreadable pool (path is a directory, EISDIR): classified unreadable with 
   assert.equal(line.detail, expected)
 })
 
-test("a stat failure other than ENOENT (ENOTDIR) is unreadable, not 'file missing'", () => {
-  const id = "zai-max-pool-enotdir"
-  const blocker = join(work, "not-a-dir")
-  writeFileSync(blocker, "x")
-  process.env.ZAI_ACCOUNTS_DIR = blocker
-  try {
-    const pool = loadPool(id, { force: true })
-    assert.deepEqual(pool.accounts, [])
-    assert.equal(pool.loadFailure?.kind, "unreadable")
-    assert.equal(pool.loadFailure?.code, "ENOTDIR")
-    const expected = errorMessageOf(() => statSync(poolPath(id)))
-    assert.match(expected, /ENOTDIR/)
-    assert.equal(pool.loadFailure?.detail, expected)
-    assert.equal(poolUnusableDetail(pool), `is unreadable (${expected}); check the path and its permissions`)
-    const line = poolLoadFailureLog(id)
-    assert.ok(line, "stat failure must be logged")
-    assert.equal(line.cause, "unreadable")
-    assert.equal(line.code, "ENOTDIR")
-  } finally {
-    process.env.ZAI_ACCOUNTS_DIR = work
-  }
-})
+// A stat failure other than ENOENT is a real, named cause. Each case builds a
+// directory layout that makes stat(poolPath) fail with a specific errno.
+const STAT_FAILURES = [
+  {
+    code: "ENOTDIR",
+    prepare(dir) {
+      writeFileSync(dir, "x") // the accounts dir is a file
+      return () => {}
+    },
+  },
+  {
+    code: "EACCES",
+    prepare(dir) {
+      mkdirSync(dir)
+      chmodSync(dir, 0o000) // no search permission on the accounts dir
+      return () => chmodSync(dir, 0o700)
+    },
+  },
+]
+
+for (const { code, prepare } of STAT_FAILURES) {
+  test(`a stat failure other than ENOENT (${code}) is unreadable, not 'file missing'`, () => {
+    assertNotRoot()
+    const id = `zai-max-pool-stat-${code.toLowerCase()}`
+    const dir = join(work, `stat-${code.toLowerCase()}`)
+    const restore = prepare(dir)
+    try {
+      withAccountsDir(dir, () => {
+        const pool = loadPool(id, { force: true })
+        assert.deepEqual(pool.accounts, [])
+        assert.equal(pool.loadFailure?.kind, "unreadable")
+        assert.equal(pool.loadFailure?.code, code)
+        const expected = errorMessageOf(() => statSync(poolPath(id)))
+        assert.match(expected, new RegExp(code))
+        assert.equal(pool.loadFailure?.detail, expected)
+        assert.equal(poolUnusableDetail(pool), `is unreadable (${expected}); check the path and its permissions`)
+        const line = poolLoadFailureLog(id)
+        assert.ok(line, "stat failure must be logged")
+        assert.equal(line.cause, "unreadable")
+        assert.equal(line.code, code)
+        assert.equal(line.detail, expected)
+        assert.equal(fileMissingLines(id).length, 0, "a stat failure is never reported as 'file missing'")
+      })
+    } finally {
+      restore()
+    }
+  })
+}
 
 for (const [name, text] of [
   ["accounts is not an array", '{"accounts":"nope"}'],
@@ -580,22 +622,27 @@ test("a file restored with the identical mtime after deletion is re-read (the mi
   assert.deepEqual(pool.accounts.map((a) => a.apiKey), ["key-rs-0002"])
 })
 
-test("a corrupt file stays cached against its mtime (no re-read until it changes)", () => {
-  const id = "zai-max-pool-corrupt-cached"
-  const T = Date.now() + 150000
-  writeRaw(id, "{not json")
-  utimesSync(poolPath(id), new Date(T), new Date(T))
-  const pool = loadPool(id)
-  assert.equal(pool.loadFailure?.kind, "corrupt")
-  writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-cc-0001" }] }))
-  utimesSync(poolPath(id), new Date(T), new Date(T))
-  loadPool(id)
-  assert.equal(pool.loadFailure?.kind, "corrupt", "unchanged mtime short-circuits the re-read")
-  utimesSync(poolPath(id), new Date(T + 5000), new Date(T + 5000))
-  loadPool(id)
-  assert.equal(pool.loadFailure, null)
-  assert.equal(pool.accounts.length, 1)
-})
+for (const [kind, badText] of [
+  ["corrupt", "{not json"],
+  ["invalid-shape", '{"accounts":"nope"}'],
+]) {
+  test(`a ${kind} file stays cached against its mtime (no re-read until it changes)`, () => {
+    const id = `zai-max-pool-${kind}-cached`
+    const T = Date.now() + 150000
+    writeRaw(id, badText)
+    utimesSync(poolPath(id), new Date(T), new Date(T))
+    const pool = loadPool(id)
+    assert.equal(pool.loadFailure?.kind, kind)
+    writeFileSync(poolPath(id), JSON.stringify({ accounts: [{ apiKey: "key-cc-0001" }] }))
+    utimesSync(poolPath(id), new Date(T), new Date(T))
+    loadPool(id)
+    assert.equal(pool.loadFailure?.kind, kind, "unchanged mtime short-circuits the re-read")
+    utimesSync(poolPath(id), new Date(T + 5000), new Date(T + 5000))
+    loadPool(id)
+    assert.equal(pool.loadFailure, null)
+    assert.equal(pool.accounts.length, 1)
+  })
+}
 
 // --- dropped entries are observable ---
 
@@ -675,8 +722,10 @@ test("watchPool: a non-ENOENT watcher failure is logged loudly once per provider
   assert.equal(events[0].code, "EMFILE")
   assert.equal(events[0].dir, work)
   assert.match(events[0].error, /too many open files/)
-  assert.match(events[0].remediation, /mtime/)
-  assert.match(events[0].remediation, /fs\.watch/)
+  assert.equal(
+    events[0].remediation,
+    "live fs.watch reload is off for this provider; the mtime re-check on every read still applies, so edits are picked up on the next request. Fix the cause (permissions, watcher limits) and restart to re-enable live reload",
+  )
 
   watchPool(id, { watchFn: failingWatch("EACCES", "permission denied, watch") })
   assert.equal(watchFailures(id).length, 2, "a different code is a different failure and logs again")
@@ -844,6 +893,74 @@ for (const [label, mode, shown] of [
   })
 }
 
+// --- perms audit and announce run on every load, failure or not ---
+
+function eventsOf(id, event) {
+  return readLog()
+    .filter((l) => l.event === event && l.providerID === id)
+    .map(({ ts, ...rest }) => rest)
+}
+
+test("a 0644 pool warns on EVERY forced load, not just the first", () => {
+  const id = "zai-max-pool-perms-twice"
+  writePool(id, [{ apiKey: "perm-key-000003" }])
+  chmodSync(poolPath(id), 0o644)
+  loadPool(id, { force: true })
+  loadPool(id, { force: true })
+  const warns = eventsOf(id, "pool_perms_warning")
+  assert.equal(warns.length, 2)
+  assert.deepEqual(warns[1], { event: "pool_perms_warning", providerID: id, path: poolPath(id), mode: "0644", detail: "pool file permissions are looser than 0600; tighten with chmod 600" })
+})
+
+for (const [kind, text] of [
+  ["corrupt", "{not json"],
+  ["invalid-shape", '{"accounts":"nope"}'],
+]) {
+  test(`a loose-permission ${kind} file still warns about its permissions`, () => {
+    const id = `zai-max-pool-perms-${kind}`
+    writeRaw(id, text)
+    chmodSync(poolPath(id), 0o644)
+    const pool = loadPool(id, { force: true })
+    assert.equal(pool.loadFailure?.kind, kind)
+    const warns = eventsOf(id, "pool_perms_warning")
+    assert.equal(warns.length, 1)
+    assert.equal(warns[0].mode, "0644")
+  })
+}
+
+test("an unreadable READ still audits permissions: a directory at the pool path (0755) warns", () => {
+  const id = "zai-max-pool-perms-eisdir"
+  mkdirSync(poolPath(id))
+  chmodSync(poolPath(id), 0o755)
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.loadFailure?.kind, "unreadable")
+  const warns = eventsOf(id, "pool_perms_warning")
+  assert.equal(warns.length, 1)
+  assert.equal(warns[0].mode, "0755")
+})
+
+// The unreadable case through a chmod-000 FILE cannot carry loose perms (mode
+// 0000 has no group/other bits), so a directory at the path is the
+// deterministic unreadable-read case that can.
+const ANNOUNCE_CASES = [
+  { name: "corrupt", seed: (id) => writeRaw(id, "{not json") },
+  { name: "invalid-shape", seed: (id) => writeRaw(id, '{"accounts":"nope"}') },
+  { name: "unreadable (EISDIR)", seed: (id) => mkdirSync(poolPath(id)) },
+]
+
+for (const { name, seed } of ANNOUNCE_CASES) {
+  test(`a ${name} pool is announced on first load and logged as reloaded on the next, both with poolSize 0`, () => {
+    const id = `zai-max-pool-announce-${name.replace(/[^a-z]/g, "")}`
+    seed(id)
+    loadPool(id, { force: true })
+    assert.deepEqual(eventsOf(id, "plugin_loaded"), [{ event: "plugin_loaded", providerID: id, poolSize: 0, path: poolPath(id) }])
+    assert.deepEqual(eventsOf(id, "pool_reloaded"), [])
+    loadPool(id, { force: true })
+    assert.equal(eventsOf(id, "plugin_loaded").length, 1, "announced exactly once")
+    assert.deepEqual(eventsOf(id, "pool_reloaded"), [{ event: "pool_reloaded", providerID: id, poolSize: 0, path: poolPath(id) }])
+  })
+}
+
 // --- injected watcher: event filtering, debounce, forced reload, unref, dispose ---
 
 function capturingWatch() {
@@ -872,7 +989,7 @@ test("watch events: other files are ignored, a null filename and the pool file r
   watchPool(id, { watchFn })
   assert.equal(w.dir, work, "the parent directory is the watch target")
   assert.equal(w.unrefs, 1, "the watcher must not keep the process alive")
-  const file = poolPath(id).split("/").pop()
+  const file = basename(poolPath(id))
   const base = reloadCount(id)
   mock.timers.enable({ apis: ["setTimeout"] })
   try {
@@ -882,7 +999,9 @@ test("watch events: other files are ignored, a null filename and the pool file r
 
     w.cb("change", file)
     w.cb("change", file)
-    mock.timers.tick(50)
+    mock.timers.tick(49)
+    assert.equal(reloadCount(id), base, "the debounce window is a full 50ms: nothing reloads at 49ms")
+    mock.timers.tick(1)
     assert.equal(reloadCount(id), base + 1, "a burst collapses into one reload, forced even though the mtime did not move")
 
     w.cb("rename", null)
@@ -894,6 +1013,23 @@ test("watch events: other files are ignored, a null filename and the pool file r
     mock.timers.tick(50)
     assert.equal(reloadCount(id), base + 2, "dispose cancels a pending debounced reload")
     assert.equal(w.closed, 1)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test("watchPool tolerates a watcher without unref(), and a late event after dispose neither throws nor loses the debounce", () => {
+  const id = "zai-max-watch-nounref"
+  let cb
+  const closed = []
+  const watcher = { close: () => closed.push(id) } // no unref(): the optional call must be skipped
+  watchPool(id, { watchFn: (_dir, handler) => ((cb = handler), watcher) })
+  assert.equal(watchFailures(id).length, 0, "a watcher without unref is not a setup failure")
+  disposeWatchers()
+  assert.deepEqual(closed, [id])
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    assert.doesNotThrow(() => cb("change", basename(poolPath(id))), "an event delivered after dispose must not throw")
   } finally {
     mock.timers.reset()
   }
@@ -940,7 +1076,7 @@ test("discoverPoolProviders: a non-ENOENT readdir failure is logged and returns 
   assert.ok(line, `discovery failure must be logged, saw: ${JSON.stringify(readLog().map((l) => l.event))}`)
   assert.equal(line.code, "ENOTDIR")
   assert.match(line.error, /ENOTDIR/)
-  assert.match(line.note, /lazily/)
+  assert.equal(line.note, "pools are not announced at startup; each pool still loads lazily on its first request")
 })
 
 test("discoverPoolProviders: an error without a code is logged with code UNKNOWN (injected readdir)", () => {
@@ -960,6 +1096,3 @@ test("discoverPoolProviders: an error without a code is logged with code UNKNOWN
   assert.equal(line.error, "readdir boom")
 })
 
-test("teardown removes temp work dir", () => {
-  rmSync(work, { recursive: true, force: true })
-})

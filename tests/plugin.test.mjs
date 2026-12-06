@@ -10,7 +10,7 @@
 // tens of milliseconds. No sleeps.
 import { test, after } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync } from "node:fs"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -287,6 +287,26 @@ test("unreadable pool file (path is a directory): fail-fast says unreadable with
   assert.match(detail, /EISDIR/)
   assert.ok(message.includes(`pool file ${pathOf(id)} is unreadable (${detail}); check the path and its permissions. Provision a key with:`), message)
   assert.doesNotMatch(message, /missing or empty/)
+})
+
+test("pool directory without search permission (stat EACCES): fail-fast says unreadable, never 'missing or empty'", async () => {
+  assert.notEqual(process.getuid(), 0, "precondition: root ignores directory permissions, so this test cannot prove anything as root")
+  const id = "zai-max-eacces"
+  const dir = join(work, "eacces-dir")
+  mkdirSync(dir)
+  chmodSync(dir, 0o000)
+  process.env.ZAI_ACCOUNTS_DIR = dir
+  try {
+    const message = await failFastError(id)
+    assertFailFastContract(message, id)
+    const detail = errorMessageOf(() => statSync(pathOf(id)))
+    assert.match(detail, /EACCES/)
+    assert.ok(message.includes(`pool file ${pathOf(id)} is unreadable (${detail}); check the path and its permissions. Provision a key with:`), message)
+    assert.doesNotMatch(message, /missing or empty/)
+  } finally {
+    chmodSync(dir, 0o700)
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
 })
 
 test("invalid-shape pool file: fail-fast says invalid shape", async () => {
