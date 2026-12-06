@@ -1,0 +1,403 @@
+// Repository controls: CODEOWNERS, the pull request template's verdict gate, the
+// README "Repository controls" section, and the shape of the actionlint workflow.
+//
+// These are plain file assertions (no mocks): each test reads the real files in
+// the working tree, so deleting or weakening a control fails here.
+import { test, describe } from "node:test"
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+const codeownersPath = join(repoRoot, ".github/CODEOWNERS")
+const templatePath = join(repoRoot, ".github/PULL_REQUEST_TEMPLATE.md")
+const workflowPath = join(repoRoot, ".github/workflows/actionlint.yml")
+const readmePath = join(repoRoot, "README.md")
+
+/** The one account that owns every path in this repository. */
+const owner = "@matthew-dresden"
+
+/** Paths whose changes must always route to the owner through an explicit CODEOWNERS rule. */
+const guardedPaths = [
+  "/.github/",
+  "/.gitleaks.toml",
+  "/githooks/",
+  "/scripts/security/",
+  "/scripts/",
+  "/ci/",
+  "/package.json",
+]
+
+const fillInLabels = ["Head sha:", "CI run (exact head):", "Panel started:", "Judge session ids:"]
+const judges = ["code", "test", "doc", "security", "changes-manifest"]
+
+/** Every check name the workflows in this repository report on a pull request. */
+const reportedChecks = [
+  "pr-title",
+  "lint",
+  "build",
+  "test",
+  "license-check",
+  "tarball-check",
+  "version-immutability",
+  "gitleaks full-history scan",
+  "actionlint",
+]
+
+/** SHA-256 of the pinned actionlint v1.7.12 linux_amd64 release tarball. */
+const actionlintSha256 = "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+
+/** Parses CODEOWNERS into ordered { pattern, owners } rules, skipping blanks and comments. */
+function parseCodeowners() {
+  return readFileSync(codeownersPath, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"))
+    .map((line) => {
+      const [pattern = "", ...owners] = line.split(/\s+/)
+      return { pattern, owners }
+    })
+}
+
+/** Returns the body of the `## heading` section up to the next `## ` heading. */
+function section(markdown, heading) {
+  const lines = markdown.split("\n")
+  const start = lines.findIndex((line) => line.trim() === `## ${heading}`)
+  if (start === -1) return ""
+  const end = lines.findIndex((line, index) => index > start && line.startsWith("## "))
+  return lines.slice(start + 1, end === -1 ? undefined : end).join("\n")
+}
+
+/** Returns the checklist item (first line plus indented continuation lines) matching `opener`. */
+function bullet(block, opener) {
+  const lines = block.split("\n")
+  const start = lines.findIndex((line) => opener.test(line))
+  if (start === -1) return ""
+  const end = lines.findIndex((line, index) => index > start && !/^\s+\S/.test(line))
+  return lines.slice(start, end === -1 ? undefined : end).join("\n")
+}
+
+/** Normalizes a CODEOWNERS pattern to the repo-relative path it names. */
+function repoRelative(pattern) {
+  return pattern.replace(/^\//, "").replace(/\/$/, "")
+}
+
+/** Lines that are neither blank nor comments. */
+function code(lines) {
+  return lines.filter((line) => line.trim() !== "" && !line.trim().startsWith("#"))
+}
+
+/** Lines of the top-level `key:` block of a workflow, up to the next top-level key. */
+function topLevelBlock(workflow, key) {
+  const lines = workflow.split("\n")
+  const start = lines.findIndex((line) => line.trimEnd() === `${key}:`)
+  if (start === -1) return []
+  const end = lines.findIndex((line, index) => index > start && /^[^\s#]/.test(line))
+  return lines.slice(start + 1, end === -1 ? undefined : end)
+}
+
+/** Splits the `actionlint` job's steps into their raw text blocks. */
+function jobSteps(workflow) {
+  const jobBody = topLevelBlock(workflow, "jobs").join("\n")
+  const stepsAt = jobBody.search(/^ {4}steps:\s*$/m)
+  if (stepsAt === -1) return []
+  return jobBody
+    .slice(stepsAt)
+    .split(/^ {6}- /m)
+    .slice(1)
+}
+
+describe("CODEOWNERS routes every path, and the guarded baseline paths explicitly, to the owner", () => {
+  test("the file exists", () => {
+    assert.equal(existsSync(codeownersPath), true)
+  })
+
+  test("every rule has a pattern and at least one owner, and the only owner is the repository owner", () => {
+    const rules = parseCodeowners()
+    assert.ok(rules.length > 0)
+    for (const rule of rules) {
+      assert.ok(rule.owners.length > 0, `rule "${rule.pattern}" has no owner`)
+      assert.deepEqual(
+        rule.owners.filter((candidate) => candidate !== owner),
+        [],
+        `rule "${rule.pattern}" names an owner other than ${owner}`,
+      )
+    }
+  })
+
+  test("the default rule for * exists once and is the first rule, because the last match wins", () => {
+    const rules = parseCodeowners()
+    assert.equal(rules.filter((rule) => rule.pattern === "*").length, 1)
+    assert.equal(rules[0]?.pattern, "*")
+  })
+
+  for (const guarded of guardedPaths) {
+    test(`guarded path ${guarded} has an explicit rule`, () => {
+      assert.ok(parseCodeowners().map((rule) => rule.pattern).includes(guarded))
+    })
+  }
+
+  test("the comments say CODEOWNERS routes review requests and only blocks a merge when branch protection requires Code Owners review", () => {
+    const text = readFileSync(codeownersPath, "utf8").replace(/\n# /g, " ")
+    assert.match(text, /CODEOWNERS routes review requests to the owner/)
+    assert.ok(text.includes("GitHub does not request a review from a pull request's own author"))
+    assert.ok(text.includes('It blocks a merge only when "Require review from Code Owners" is enabled in branch protection'))
+    assert.doesNotMatch(text, /this (file|change) (does not|doesn't) (change|make)/i)
+  })
+
+  test("every explicit rule names a path that exists in the repository", () => {
+    const missing = parseCodeowners()
+      .filter((rule) => rule.pattern !== "*")
+      .filter((rule) => !existsSync(join(repoRoot, repoRelative(rule.pattern))))
+      .map((rule) => rule.pattern)
+    assert.deepEqual(missing, [])
+  })
+})
+
+describe("pull request template carries the verdict gate", () => {
+  /** Read per test, unconditionally, so a missing template fails with a clear ENOENT. */
+  const readTemplate = () => readFileSync(templatePath, "utf8")
+  const gate = () => section(readTemplate(), "Verdict gate")
+
+  test("the file exists", () => {
+    assert.equal(existsSync(templatePath), true)
+  })
+
+  for (const heading of ["## Summary", "## Verification", "## Changes manifest", "## Verdict gate"]) {
+    test(`has the ${heading} section`, () => {
+      assert.ok(readTemplate().includes(heading))
+    })
+  }
+
+  for (const judge of judges) {
+    test(`the stays-draft item of the Verdict gate names the ${judge} judge`, () => {
+      const draftItem = bullet(gate(), /stays draft/i)
+      assert.notEqual(draftItem, "")
+      assert.match(draftItem, new RegExp(`(?<![\\w-])${judge}(?![\\w-])`, "i"))
+    })
+  }
+
+  test("the stays-draft item says all five verdicts must cover the current head", () => {
+    const draftItem = bullet(gate(), /stays draft/i)
+    assert.match(draftItem, /stays draft until all five judge verdicts/i)
+    assert.match(draftItem, /current head/i)
+  })
+
+  test("the Verdict gate states that any new commit voids prior verdicts", () => {
+    const voidItem = bullet(gate(), /new commit voids/i)
+    assert.notEqual(voidItem, "")
+    assert.match(voidItem, /prior verdicts/i)
+  })
+
+  test("the Verdict gate states a merge needs a registered verdict-marker approval plus green required checks, never green CI alone", () => {
+    const mergeItem = bullet(gate(), /verdict-marker approval/i)
+    assert.notEqual(mergeItem, "")
+    assert.match(mergeItem, /verdict-marker approval from an authorized actor/i)
+    assert.match(mergeItem, /required checks/i)
+    assert.match(mergeItem, /never green CI alone/i)
+    assert.ok(
+      mergeItem.includes("The registry of markers and authorized actors is declared by the repository owner outside this repository."),
+    )
+    assert.doesNotMatch(mergeItem, /declared verdict-marker registry/i)
+  })
+
+  for (const label of fillInLabels) {
+    test(`the Verdict gate has the fill-in label ${label}`, () => {
+      assert.ok(gate().includes(label))
+    })
+  }
+
+  test("does not invent a marker syntax", () => {
+    const template = readTemplate()
+    assert.notEqual(template, "")
+    assert.ok(!template.includes("<!--"))
+  })
+})
+
+describe("README documents the repository controls without overstating them", () => {
+  const readmeSection = () => section(readFileSync(readmePath, "utf8"), "Repository controls")
+
+  test("has a Repository controls section", () => {
+    assert.notEqual(readmeSection(), "")
+  })
+
+  for (const guarded of guardedPaths) {
+    test(`lists the guarded path ${guarded}`, () => {
+      assert.ok(readmeSection().includes(`\`${guarded.replace(/^\//, "")}\``))
+    })
+  }
+
+  test("says CODEOWNERS blocks a merge only when branch protection requires code-owner review", () => {
+    const text = readmeSection()
+    assert.ok(text.includes("Require review from Code Owners"))
+    assert.match(text, /branch protection/i)
+  })
+
+  test("does not claim the baseline can only change by reviewed pull request", () => {
+    assert.notEqual(readmeSection(), "")
+    assert.doesNotMatch(readmeSection(), /(may|can) only change by (a )?reviewed (pull request|PR)/i)
+    assert.doesNotMatch(readmeSection(), /only change[s]? by (a )?reviewed (pull request|PR)/i)
+  })
+
+  test("names the full path of this test file", () => {
+    assert.ok(readmeSection().includes("tests/repo-controls.test.mjs"))
+  })
+
+  test("states the verdict gate needs a verdict-marker approval, never green CI alone", () => {
+    const text = readmeSection()
+    assert.match(text, /verdict-marker approval from an authorized actor/i)
+    assert.match(text, /never green CI alone/i)
+  })
+
+  test("makes no exhaustive claim about what branch protection enforces", () => {
+    const text = readmeSection()
+    assert.notEqual(text, "")
+    assert.doesNotMatch(text, /enforces only/i)
+    assert.doesNotMatch(text, /only enforces/i)
+    assert.doesNotMatch(text, /enforces\s+(just|solely)/i)
+  })
+
+  test("says CODEOWNERS routes review requests and GitHub does not request a review from a PR's own author", () => {
+    const text = readmeSection()
+    assert.match(text, /CODEOWNERS routes review requests to the owner/)
+    assert.ok(text.includes("GitHub does not request a review from a pull request's own author"))
+    assert.match(text, /setting configured outside this repository's files/)
+    assert.doesNotMatch(text, /this change (does not|doesn't) make/i)
+  })
+
+  for (const check of reportedChecks) {
+    test(`names the reported check ${check}`, () => {
+      assert.ok(readmeSection().includes(`\`${check}\``))
+    })
+  }
+
+  test("says which checks are required, and whether a verdict approval is technically enforced, is configured in branch protection settings", () => {
+    assert.ok(
+      readmeSection().includes(
+        "Which checks are required, and whether a verdict approval is technically enforced, is configured in the repository's branch protection settings, not by this repository's files.",
+      ),
+    )
+  })
+})
+
+describe("every reported check name exists in a workflow", () => {
+  const workflowDir = join(repoRoot, ".github/workflows")
+  const jobNames = () => {
+    const names = new Set()
+    for (const file of ["ci.yml", "security.yml", "actionlint.yml"]) {
+      const text = readFileSync(join(workflowDir, file), "utf8")
+      for (const line of topLevelBlock(text, "jobs")) {
+        const job = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line)
+        if (job) names.add(job[1])
+        const explicit = /^ {4}name:\s*(.+?)\s*$/.exec(line)
+        if (explicit) names.add(explicit[1])
+      }
+    }
+    return names
+  }
+
+  for (const check of reportedChecks) {
+    test(`${check} is a job id or job name in ci.yml, security.yml, or actionlint.yml`, () => {
+      assert.ok(jobNames().has(check), `no workflow job reports "${check}"`)
+    })
+  }
+})
+
+describe("actionlint workflow reports on every pull request and runs a pinned, verified tool", () => {
+  const readWorkflow = () => readFileSync(workflowPath, "utf8")
+
+  test("the file exists and is named actionlint", () => {
+    assert.equal(existsSync(workflowPath), true)
+    assert.match(readWorkflow(), /^name: actionlint\s*$/m)
+  })
+
+  test("pull_request is bare: no paths, branches, or types filter, so the required check always reports", () => {
+    const onBlock = topLevelBlock(readWorkflow(), "on")
+    const at = onBlock.findIndex((line) => /^ {2}pull_request:\s*$/.test(line))
+    assert.notEqual(at, -1, "pull_request trigger missing or not bare")
+    const next = code(onBlock.slice(at + 1))[0] ?? ""
+    assert.match(next, /^ {2}[a-z_]+:/, "pull_request must be followed by a sibling trigger, not a filter")
+  })
+
+  test("also runs on push to main and on workflow_dispatch", () => {
+    const onText = topLevelBlock(readWorkflow(), "on").join("\n")
+    assert.match(onText, /^ {2}push:\s*\n {4}branches: \[main\]\s*$/m)
+    assert.match(onText, /^ {2}workflow_dispatch: \{\}\s*$/m)
+  })
+
+  test("never uses pull_request_target or workflow_run", () => {
+    assert.doesNotMatch(readWorkflow(), /pull_request_target/)
+    assert.doesNotMatch(readWorkflow(), /workflow_run/)
+  })
+
+  test("permissions are exactly contents: read, declared once at the top level", () => {
+    const workflow = readWorkflow()
+    assert.equal((workflow.match(/^\s*permissions:/gm) ?? []).length, 1)
+    assert.deepEqual(
+      code(topLevelBlock(workflow, "permissions")).map((line) => line.trim()),
+      ["contents: read"],
+    )
+  })
+
+  test("has exactly one job with id actionlint, with no name and no if", () => {
+    const jobLines = topLevelBlock(readWorkflow(), "jobs")
+    const ids = jobLines.map((line) => /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line)?.[1]).filter(Boolean)
+    assert.deepEqual(ids, ["actionlint"])
+    assert.equal(jobLines.filter((line) => /^ {4}(name|if):/.test(line)).length, 0)
+  })
+
+  test("runs on a GitHub-hosted ubuntu-latest runner", () => {
+    const jobLines = topLevelBlock(readWorkflow(), "jobs")
+    assert.ok(jobLines.some((line) => /^ {4}runs-on: ubuntu-latest\s*$/.test(line)))
+  })
+
+  test("every uses: is pinned to a 40-hex commit SHA", () => {
+    const uses = readWorkflow()
+      .split("\n")
+      .filter((line) => /\buses:/.test(line) && !line.trim().startsWith("#"))
+    assert.ok(uses.length > 0)
+    for (const line of uses) {
+      assert.match(line, /uses:\s*[\w./-]+@[0-9a-f]{40}(\s|$)/, `unpinned action: ${line.trim()}`)
+    }
+  })
+
+  test("checkout does not persist credentials", () => {
+    const checkout = jobSteps(readWorkflow()).find((step) => /uses: actions\/checkout@/.test(step))
+    assert.ok(checkout, "checkout step missing")
+    assert.match(checkout, /persist-credentials: false/)
+  })
+
+  test("the install step uses shell: bash with set -euo pipefail and verifies the pinned sha256 before extracting", () => {
+    const install = jobSteps(readWorkflow()).find((step) => /ACTIONLINT_SHA256/.test(step) && /sha256sum/.test(step))
+    assert.ok(install, "install step missing")
+    assert.match(install, /shell: bash/)
+    assert.match(install, /set -euo pipefail/)
+    assert.ok(
+      install.split("\n").some((line) => line.trim() === `ACTIONLINT_SHA256: ${actionlintSha256}`),
+      "pinned digest missing from install step env",
+    )
+    assert.match(install, /ACTIONLINT_VERSION: 1\.7\.12/)
+    const lines = install.split("\n").map((line) => line.trim())
+    const verifyAt = lines.indexOf('echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c -')
+    assert.notEqual(verifyAt, -1, "sha256 verification line missing, or something is chained after it")
+    const extractAt = lines.findIndex((line) => line.startsWith("tar "))
+    assert.notEqual(extractAt, -1, "extraction step missing")
+    assert.ok(verifyAt < extractAt, "digest must be verified before extraction")
+  })
+
+  test("the install step downloads from the actionlint releases and does not rely on a checksums file", () => {
+    const install = jobSteps(readWorkflow()).find((step) => /sha256sum/.test(step))
+    assert.ok(install)
+    assert.match(install, /https:\/\/github\.com\/rhysd\/actionlint\/releases\/download\//)
+    assert.doesNotMatch(install, /checksums/i)
+  })
+
+  test("the last step runs ./actionlint -color with shell: bash", () => {
+    const steps = jobSteps(readWorkflow())
+    const last = steps[steps.length - 1] ?? ""
+    assert.match(last, /shell: bash/)
+    assert.match(last, /run: \.\/actionlint -color\s*$/)
+  })
+})
