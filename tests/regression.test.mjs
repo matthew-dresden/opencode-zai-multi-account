@@ -6,9 +6,11 @@
 import { test, after } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { withEnv } from "./helpers/env.mjs"
+import { ATTRIBUTION_PREFIX, assertAttributedOnce } from "./helpers/attribution.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-regression-test-"))
 const LOG = join(work, "regression.log")
@@ -19,7 +21,7 @@ process.env.ZAI_MULTI_ACCOUNT_LOG = LOG
 const mod = await import("../index.js")
 const { pathOf, disposeWatchers } = await import("../src/pool.js")
 const config = await import("../src/config.js")
-const { maskKey, pluginError } = await import("../src/log.js")
+const { maskKey, pluginError, errText, isSubscriptionEndpoint, requestUrl } = await import("../src/log.js")
 
 function makeCtx() {
   const hooks = new Map()
@@ -219,6 +221,61 @@ test("the offending value is bounded: a leading prefix and a truncation marker s
   })
 })
 
+// The echo bound is applied to the JSON-QUOTED form of the value (the two
+// quote characters and any escape backslashes count): at most ECHO_LIMIT
+// characters of it are echoed, then the exact marker. Pinned here as the
+// contract; src/config.js owns the implementation.
+const ECHO_LIMIT = 64
+const TRUNCATION_MARKER = "...(truncated)"
+const ALPHABET = "abcdefghijklmnopqrstuvwxyz"
+
+// A non-numeric value (always invalid) of exactly n characters with a distinct
+// character at every position, so a wrong slice offset changes the echo.
+function distinct(n) {
+  return ALPHABET.repeat(Math.ceil(n / ALPHABET.length)).slice(0, n)
+}
+
+function expectedInvalidMessage(variable, echoed, dflt) {
+  return (
+    `${ATTRIBUTION_PREFIX}invalid ${variable}=${echoed}: must be a positive finite number. ` +
+    `Set ${variable} to a positive number, or unset it to use the default ${dflt}`
+  )
+}
+
+// raw -> exact echo. The JSON form is `"` + raw + `"` (ECHO_LIMIT chars when
+// raw is ECHO_LIMIT - 2 long), so the cut falls one raw char later than raw.length.
+const BOUNDARY_CASES = [
+  { label: "json form ECHO_LIMIT-1 chars: whole", raw: distinct(ECHO_LIMIT - 3), echoed: `"${distinct(ECHO_LIMIT - 3)}"` },
+  { label: "json form exactly ECHO_LIMIT chars: whole, no marker", raw: distinct(ECHO_LIMIT - 2), echoed: `"${distinct(ECHO_LIMIT - 2)}"` },
+  { label: "json form ECHO_LIMIT+1 chars: first ECHO_LIMIT chars plus marker", raw: distinct(ECHO_LIMIT - 1), echoed: `"${distinct(ECHO_LIMIT - 1)}${TRUNCATION_MARKER}` },
+  { label: "json form ECHO_LIMIT+2 chars: first ECHO_LIMIT chars plus marker", raw: distinct(ECHO_LIMIT), echoed: `"${distinct(ECHO_LIMIT - 1)}${TRUNCATION_MARKER}` },
+  { label: "huge value: first ECHO_LIMIT chars plus marker", raw: distinct(5000), echoed: `"${distinct(ECHO_LIMIT - 1)}${TRUNCATION_MARKER}` },
+  // Each embedded quote is two characters in the JSON form: 31 quotes -> 2 + 62 = 64 chars (whole).
+  { label: "escaped quotes: json form exactly ECHO_LIMIT chars, whole", raw: '"'.repeat(31), echoed: `"${'\\"'.repeat(31)}"` },
+  // 32 quotes -> 66 chars: the cut falls between a backslash and its quote.
+  { label: "escaped quotes: json form over ECHO_LIMIT, cut mid-escape", raw: '"'.repeat(32), echoed: `"${'\\"'.repeat(31)}\\${TRUNCATION_MARKER}` },
+]
+
+test("the echoed value is bounded to exactly ECHO_LIMIT characters of its JSON form, then the exact marker - for every knob", async () => {
+  for (const { variable, getter, dflt } of NUMERIC_KNOBS) {
+    for (const { label, raw, echoed } of BOUNDARY_CASES) {
+      await withEnv({ ...unsetAllKnobs, [variable]: raw }, () => {
+        let err
+        try {
+          config[getter]()
+        } catch (e) {
+          err = e
+        }
+        const where = `${variable} / ${label}`
+        assert.ok(err, `${where}: must throw`)
+        assertConfigError(err, where)
+        assert.equal(err.message, expectedInvalidMessage(variable, echoed, dflt), `${where}: exact message`)
+        assert.equal(err.message.includes(TRUNCATION_MARKER), echoed.endsWith(TRUNCATION_MARKER), `${where}: marker present iff truncated`)
+      })
+    }
+  }
+})
+
 test("unset numeric env yields the documented default for every knob", async () => {
   await withEnv(unsetAllKnobs, () => {
     for (const { getter, dflt } of NUMERIC_KNOBS) assert.equal(config[getter](), dflt, getter)
@@ -264,6 +321,76 @@ test("validateConfig fails on the first invalid knob in documented order", async
       return err.message.includes("ZAI_QUOTA_POLL_MS") && !err.message.includes("ZAI_ROTATE_COOLDOWN_MS")
     })
   })
+})
+
+// The validation order is the one src/config.js documents (the validateConfig
+// comment) and README.md states (the four-knob sentence): quota wait max,
+// quota poll, max retry attempts, rotate cooldown. It is implicit in the order
+// of the four calls in validateConfig, so it is asserted here as the
+// documented order, over every adjacent pair.
+const DOCUMENTED_VALIDATION_ORDER = ["ZAI_QUOTA_WAIT_MAX_MS", "ZAI_QUOTA_POLL_MS", "ZAI_MAX_RETRY_ATTEMPTS", "ZAI_ROTATE_COOLDOWN_MS"]
+const ADJACENT_PAIRS = DOCUMENTED_VALIDATION_ORDER.slice(1).map((second, i) => ({ first: DOCUMENTED_VALIDATION_ORDER[i], second }))
+
+test("the documented validation order covers exactly the four numeric knobs", () => {
+  assert.deepEqual([...DOCUMENTED_VALIDATION_ORDER].sort(), NUMERIC_KNOBS.map((k) => k.variable).sort())
+  assert.equal(ADJACENT_PAIRS.length, 3)
+})
+
+for (const { first, second } of ADJACENT_PAIRS) {
+  test(`validateConfig reports ${first} before ${second} when both are invalid`, async () => {
+    await withEnv({ ...unsetAllKnobs, [first]: "bad-first", [second]: "bad-second" }, () => {
+      assert.throws(() => config.validateConfig(), (err) => {
+        assertConfigError(err, `validateConfig ${first} before ${second}`)
+        assert.ok(err.message.includes(`${first}="bad-first"`), `names the earlier knob ${first}, got: ${err.message}`)
+        assert.ok(!err.message.includes(second), `must not name the later knob ${second}, got: ${err.message}`)
+        return true
+      })
+    })
+  })
+}
+
+test("validateConfig with every knob invalid reports the first knob in the documented order", async () => {
+  const allBad = Object.fromEntries(DOCUMENTED_VALIDATION_ORDER.map((v) => [v, `bad-${v}`]))
+  await withEnv(allBad, () => {
+    assert.throws(() => config.validateConfig(), (err) => {
+      assertConfigError(err, "validateConfig all-invalid")
+      assert.ok(err.message.includes(DOCUMENTED_VALIDATION_ORDER[0]), `names ${DOCUMENTED_VALIDATION_ORDER[0]}, got: ${err.message}`)
+      for (const later of DOCUMENTED_VALIDATION_ORDER.slice(1)) assert.ok(!err.message.includes(later), `must not name ${later}, got: ${err.message}`)
+      return true
+    })
+  })
+})
+
+// --- attribution prefix: present exactly once ---
+
+test("every ConfigError message carries the attribution prefix exactly once", async () => {
+  for (const { variable, getter } of NUMERIC_KNOBS) {
+    for (const value of INVALID_VALUES) {
+      await withEnv({ ...unsetAllKnobs, [variable]: value }, () => {
+        assert.throws(() => config[getter](), (err) => {
+          assertAttributedOnce(err.message, `${variable}=${JSON.stringify(value)}`)
+          return true
+        })
+      })
+    }
+  }
+})
+
+test("a ConfigError built directly carries the prefix exactly once, and pluginError does too", () => {
+  assert.equal(new config.ConfigError("boom").message, `${ATTRIBUTION_PREFIX}boom`)
+  assert.equal(pluginError("boom").message, `${ATTRIBUTION_PREFIX}boom`)
+  assert.equal(config.PLUGIN_ERROR_PREFIX, ATTRIBUTION_PREFIX, "the shared prefix constant is the documented attribution text")
+})
+
+test("ConfigError is a direct Error subclass; pluginError is a plain, differently-typed Error", () => {
+  assert.equal(Object.getPrototypeOf(config.ConfigError), Error, "ConfigError extends Error directly")
+  const err = new config.ConfigError("boom")
+  assert.equal(err.constructor, config.ConfigError)
+  assert.ok(!(err instanceof TypeError) && !(err instanceof RangeError), "not a TypeError/RangeError")
+  const plain = pluginError("boom")
+  assert.ok(!(plain instanceof config.ConfigError), "pluginError must not masquerade as a ConfigError")
+  assert.equal(plain.name, "Error")
+  assert.equal(plain.constructor, Error)
 })
 
 test("setup() rejects before registering any hook when a numeric knob is invalid", async () => {
@@ -315,6 +442,19 @@ test("blank ZAI_QUOTA_WAIT_DISABLED / ZAI_MULTI_ACCOUNT_LOG / ZAI_ACCOUNTS_DIR s
 
 // --- fail-fast message contract ---
 
+test("failFastMessage is the exact documented contract text", () => {
+  assert.equal(
+    config.failFastMessage("zai-max-brim", "/pools/zai-accounts-zai-max-brim.json", "is missing or empty"),
+    'provider "zai-max-brim" has no usable keys: pool file /pools/zai-accounts-zai-max-brim.json is missing or empty. ' +
+      "Provision a key with: aws ssm get-parameter --name /brimcapitalgroup/zai-max-brim/api-key --with-decryption " +
+      'then write the pool file /pools/zai-accounts-zai-max-brim.json as {"accounts":[{"label":"<plan>","type":"plan","apiKey":"<key from SSM>"}]} (chmod 600)',
+  )
+})
+
+test("the provider prefix is exactly zai-max- (a lookalike without the dash is not owned)", () => {
+  assert.equal(config.PROVIDER_PREFIX, "zai-max-")
+})
+
 test("failFastMessage names provider, pool path, the SSM command, and the pool shape", () => {
   const providerID = "zai-max-brim"
   const thrown = pluginError(config.failFastMessage(providerID, pathOf(providerID), "is missing or empty"))
@@ -332,6 +472,7 @@ test("maskKey shows first4/last4 for normal keys and fully masks short or non-st
   assert.equal(maskKey("supersecret-key-material-9999"), "supe...9999")
   assert.equal(maskKey("abcdefghijkl"), "abcd...ijkl")
   assert.equal(maskKey("abcd"), "****", "keys shorter than 8 characters must be fully masked")
+  assert.equal(maskKey("1234567"), "****", "a 7-character key is still fully masked (the 4+4 mask would expose all of it)")
   assert.equal(maskKey("12345678"), "1234...5678")
   assert.equal(maskKey(undefined), "****")
   assert.equal(maskKey(null), "****")
@@ -356,4 +497,49 @@ test("the ported helpers remain importable (zai-quota, request-body, model-profi
   assert.equal(typeof body.withProfileBody, "function")
   assert.equal(typeof profiles.applyProfileToBody, "function")
   assert.equal(typeof profiles.resolveProfile, "function")
+})
+
+// --- log helpers ---
+
+test("errText prefers a non-empty message and otherwise stringifies the value", () => {
+  assert.equal(errText(new Error("boom")), "boom")
+  assert.equal(errText(new Error("")), "Error", "an empty message falls through to String(err)")
+  assert.equal(errText("plain"), "plain")
+  assert.equal(errText(null), "null", "null must not throw")
+  assert.equal(errText(undefined), "undefined", "undefined must not throw")
+})
+
+test("isSubscriptionEndpoint matches the /coding/ path segment only, and never throws on non-strings", () => {
+  assert.equal(isSubscriptionEndpoint("https://api.z.ai/api/coding/paas/v4/chat/completions"), true)
+  assert.equal(isSubscriptionEndpoint("https://api.z.ai/api/paas/v4/chat/completions"), false)
+  assert.equal(isSubscriptionEndpoint("https://api.z.ai/api/encoding/v4/x"), false, "a lookalike segment is not /coding/")
+  assert.equal(isSubscriptionEndpoint(undefined), false)
+  assert.equal(isSubscriptionEndpoint(null), false)
+})
+
+test("requestUrl normalizes strings and Request objects, and yields an empty string for unparseable input", () => {
+  assert.equal(requestUrl("https://api.z.ai"), "https://api.z.ai/", "normalized through URL")
+  assert.equal(requestUrl(new Request("https://api.z.ai/a/b")), "https://api.z.ai/a/b")
+  assert.equal(requestUrl("not a url"), "")
+})
+
+test("logLine writes one JSON line with an ISO timestamp to stderr when no log path is configured (nothing on stdout)", () => {
+  const logModule = new URL("../src/log.js", import.meta.url).href
+  const env = { ...process.env }
+  delete env.ZAI_MULTI_ACCOUNT_LOG
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `import { logLine } from ${JSON.stringify(logModule)}; logLine({ event: "probe", providerID: "zai-max-x" })`],
+    { env, encoding: "utf8" },
+  )
+  assert.equal(child.status, 0, `child failed: ${child.stderr}`)
+  assert.equal(child.stdout, "", "nothing goes to stdout")
+  assert.ok(child.stderr.endsWith("\n"), "the line is newline-terminated")
+  const lines = child.stderr.trimEnd().split("\n")
+  assert.equal(lines.length, 1)
+  const entry = JSON.parse(lines[0])
+  assert.equal(entry.event, "probe")
+  assert.equal(entry.providerID, "zai-max-x")
+  assert.equal(typeof entry.ts, "string")
+  assert.equal(new Date(entry.ts).toISOString(), entry.ts, "ts is an ISO-8601 instant")
 })

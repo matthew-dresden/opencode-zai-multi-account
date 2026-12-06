@@ -14,6 +14,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync } from "no
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { withEnv } from "./helpers/env.mjs"
+import { assertAttributedOnce } from "./helpers/attribution.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-plugin-test-"))
 const LOG = join(work, "plugin.log")
@@ -220,6 +221,36 @@ test("empty pool fails fast: error names provider, pool path, and the SSM comman
   assert.equal(event.request.headers.get("authorization"), null, "no request may escape without credentials")
   const logged = readLog().find((l) => l.event === "request_error" && l.providerID === "zai-max-nosuch" && l.scope === "resolve")
   assert.ok(logged, "the fail-fast must be logged loudly")
+})
+
+test("attribution: the thrown and the logged fail-fast error each carry the plugin prefix exactly once", async () => {
+  const event = reqEvent("zai-max-nosuch-attrib")
+  let thrown
+  await assert.rejects(hooks.get("http.request").cb(event), (err) => {
+    thrown = err
+    return true
+  })
+  assertAttributedOnce(thrown.message, "thrown fail-fast error")
+  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-nosuch-attrib" && l.scope === "resolve").pop()
+  assert.ok(logged, "the fail-fast must be logged")
+  assertAttributedOnce(logged.error, "logged fail-fast error")
+  assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
+})
+
+test("attribution: a malformed key fails the auth path with the prefix exactly once, thrown and logged", async () => {
+  writePool("zai-max-badkey", [{ label: "k1", type: "plan", apiKey: "bad\nkey-material-1" }])
+  const event = reqEvent("zai-max-badkey")
+  let thrown
+  await assert.rejects(hooks.get("http.request").cb(event), (err) => {
+    thrown = err
+    return true
+  })
+  assert.match(thrown.message, /http\.request auth failed for provider "zai-max-badkey"/)
+  assertAttributedOnce(thrown.message, "thrown auth-failure error")
+  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-badkey" && l.scope === "auth").pop()
+  assert.ok(logged, "the auth failure must be logged")
+  assertAttributedOnce(logged.error, "logged auth-failure error")
+  assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
 })
 
 // --- 401/403 disable + rotation ---
@@ -485,6 +516,56 @@ test("all keys cooling past the budget: the request fails fast naming the state 
 
 // --- guarded hooks + observability ---
 
+test("budget exhaustion reports each knob's own value in the error and in the hold_exhausted log line", async () => {
+  writePool("zai-max-knobvals", [{ label: "x1", apiKey: "knobvals-key-alph" }])
+  // Four distinct values, so a knob read in the wrong place cannot pass.
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "7", ZAI_QUOTA_POLL_MS: "11" }, async () => {
+    const event = reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")
+    await hooks.get("http.request").cb(event)
+    await hooks.get("http.response").cb(resEvent(event, 429))
+
+    let thrown
+    await assert.rejects(hooks.get("http.request").cb(reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")), (err) => {
+      thrown = err
+      return true
+    })
+    assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 7\); refusing/)
+    const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-knobvals").pop()
+    assert.ok(logged, "the exhaustion must be logged")
+    assert.equal(logged.capMs, 25)
+    assert.equal(logged.maxAttempts, 7)
+    assert.equal(logged.heldMs, 25)
+    assert.equal(logged.holdAttempts, 2)
+  })
+})
+
+test("the hold-attempt bound is ZAI_MAX_RETRY_ATTEMPTS: a bound below one attempt refuses before any hold", async () => {
+  writePool("zai-max-attemptbound", [{ label: "a1", apiKey: "attempt-key-alpha-1" }])
+  // 0.5 is a valid knob (finite, > 0) and is below the first hold attempt (1); the wait cap is small so
+  // a wrongly-read bound would hold ~25ms and report two attempts instead of failing at once.
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "0.5" }, async () => {
+    const event = reqEvent("zai-max-attemptbound", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptbound-sess")
+    await hooks.get("http.request").cb(event)
+    await hooks.get("http.response").cb(resEvent(event, 429))
+    await assert.rejects(
+      hooks.get("http.request").cb(reqEvent("zai-max-attemptbound", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptbound-sess")),
+      (err) => /held 0ms of the 25ms cap across 1 hold attempts \(max 0\.5\)/.test(err.message),
+    )
+  })
+})
+
+test("the key_cooldown log line reports the configured cooldown, not another knob", async () => {
+  writePool("zai-max-cdlog", [{ label: "c1", apiKey: "cdlog-key-alpha-1" }])
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "12345", ZAI_QUOTA_WAIT_MAX_MS: "99999", ZAI_QUOTA_POLL_MS: "77", ZAI_MAX_RETRY_ATTEMPTS: "9" }, async () => {
+    const event = reqEvent("zai-max-cdlog")
+    await hooks.get("http.request").cb(event)
+    await hooks.get("http.response").cb(resEvent(event, 429))
+    const logged = readLog().filter((l) => l.event === "key_cooldown" && l.providerID === "zai-max-cdlog").pop()
+    assert.ok(logged, "the cooldown must be logged")
+    assert.equal(logged.cooldownMs, 12345)
+  })
+})
+
 test("malformed retry event: no throw, no decision (host default preserved)", async () => {
   const event = reqEvent("zai-max-brim")
   const retry = retryEvent(event, 429, 2)
@@ -546,6 +627,13 @@ test("non-zai-max provider events are untouched: no auth injection, no retry dec
   assert.ok(!readLog().some((l) => l.providerID === "openrouter" && l.event === "key_cooldown"), "no classification for foreign providers")
 })
 
+test("a lookalike provider id without the dash after zai-max is not owned", async () => {
+  writePool("zai-maxlookalike", [{ label: "x1", type: "plan", apiKey: "look-key-alpha-001" }])
+  const event = reqEvent("zai-maxlookalike")
+  await hooks.get("http.request").cb(event)
+  assert.equal(event.request.headers.get("authorization"), null, "zai-maxlookalike does not start with zai-max-")
+})
+
 // --- logging hygiene ---
 
 test("log lines mask keys to first4/last4 and never carry full key material", async () => {
@@ -586,6 +674,7 @@ test("runtime retune to an invalid knob fails the auth path loudly and is logged
     const logged = readLog().filter((l) => l.event === "request_error" && l.scope === "resolve" && l.providerID === "zai-max-retune-auth").pop()
     assert.ok(logged, "the auth-path failure must be logged")
     assert.match(logged.error, /ZAI_QUOTA_WAIT_MAX_MS/)
+    assertAttributedOnce(logged.error, "logged ConfigError")
   })
 })
 
@@ -600,5 +689,6 @@ test("runtime retune to an invalid knob inside the guarded retry hook is logged,
     const failure = readLog().filter((l) => l.event === "hook_non_essential_failure" && l.hook === "retry" && l.providerID === "zai-max-retune-retry").pop()
     assert.ok(failure, "the guarded hook failure must be logged")
     assert.match(failure.error, /ZAI_QUOTA_WAIT_MAX_MS/)
+    assertAttributedOnce(failure.error, "logged guarded-hook ConfigError")
   })
 })
