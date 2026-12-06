@@ -299,6 +299,15 @@ test("pool whose entries all lack a usable apiKey: fail-fast says N entries but 
   assert.deepEqual(dropped.droppedIndices, [0, 1, 2])
 })
 
+test("pool with exactly one unusable entry: fail-fast says 1 entries but none usable, not 'missing or empty'", async () => {
+  const id = "zai-max-oneunusable"
+  writeRawPool(id, JSON.stringify({ accounts: [{ label: "only", apiKey: "" }] }))
+  const message = await failFastError(id)
+  assertFailFastContract(message, id)
+  assert.match(message, /has 1 entries but none has a usable apiKey \(a non-empty string\); fix or re-derive it/)
+  assert.doesNotMatch(message, /missing or empty/)
+})
+
 test("a genuinely empty accounts list keeps the 'missing or empty' text", async () => {
   const id = "zai-max-emptylist"
   writeRawPool(id, '{"accounts":[]}')

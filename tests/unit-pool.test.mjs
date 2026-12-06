@@ -73,6 +73,13 @@ test("inspectPool defaults missing label/type and flags junk shapes invalid with
   }
 })
 
+test("inspectPool numbers default labels by position among kept accounts, not by file index", () => {
+  assert.deepEqual(inspectPool([{ apiKey: "" }, { apiKey: "k-0001" }]).accounts.map((a) => a.label), ["key-1"])
+  const gap = inspectPool([{ apiKey: "key-a-0001" }, { label: "dropped" }, { apiKey: "key-b-0001" }])
+  assert.deepEqual(gap.droppedIndices, [1])
+  assert.deepEqual(gap.accounts.map((a) => a.label), ["key-1", "key-2"])
+})
+
 // --- loadPool: missing file, first load, announce ---
 
 test("loadPool on a missing file: empty pool, no throw", () => {
@@ -279,6 +286,7 @@ test("corrupt pool JSON: classified corrupt, empty pool, and the log never carri
   const line = poolLoadFailureLog(id)
   assert.ok(line, `pool_load failure must be logged, saw: ${JSON.stringify(readLog().map((l) => l.event))}`)
   assert.equal(line.cause, "corrupt")
+  assert.equal(line.detail, "not valid JSON")
   assert.equal(line.path, poolPath(id))
   assert.equal("error" in line, false, "the raw parser message field must be gone from the log line")
   const lines = rawLogLinesFor(id)
@@ -300,6 +308,7 @@ test("unreadable pool (path is a directory, EISDIR): classified unreadable with 
   assert.ok(line, "pool_load failure must be logged")
   assert.equal(line.cause, "unreadable")
   assert.equal(line.code, "EISDIR")
+  assert.match(line.detail, /EISDIR/)
 })
 
 test("a stat failure other than ENOENT (ENOTDIR) is unreadable, not 'file missing'", () => {
@@ -361,6 +370,16 @@ test("loadFailure is null for a missing file and reset on every load once the fi
   assert.equal(loadPool(id, { force: true }).loadFailure, null)
 })
 
+test("exactly one entry lacking a usable apiKey is reported as 1 entries with no usable apiKey, never 'missing or empty'", () => {
+  const id = "zai-max-pool-one-unusable"
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "only", apiKey: "" }] }))
+  const pool = loadPool(id, { force: true })
+  assert.equal(pool.entryCount, 1)
+  assert.equal(pool.accounts.length, 0)
+  assert.equal(poolUnusableDetail(pool), "has 1 entries but none has a usable apiKey (a non-empty string); fix or re-derive it")
+  assert.notEqual(poolUnusableDetail(pool), "is missing or empty")
+})
+
 test("the missing-file branch resets a corrupt classification: no loadFailure, 'missing or empty'", () => {
   const id = "zai-max-pool-reset-corrupt"
   writeRaw(id, "{not json")
@@ -401,6 +420,28 @@ test("a non-ENOENT stat failure on a LOADED pool clears accounts and mtime and c
     assert.equal(pool.mtimeMs, 0)
     assert.equal(pool.loadFailure?.kind, "unreadable")
     assert.equal(pool.loadFailure?.code, "ENOTDIR")
+  } finally {
+    process.env.ZAI_ACCOUNTS_DIR = work
+  }
+})
+
+test("a stat failure on a loaded all-dropped pool resets entryCount and reports the unreadable cause", () => {
+  const id = "zai-max-pool-alldropped-enotdir"
+  const sub = join(work, "alldropped-enotdir")
+  mkdirSync(sub)
+  process.env.ZAI_ACCOUNTS_DIR = sub
+  try {
+    writeRaw(id, JSON.stringify({ accounts: [{ label: "a" }, { label: "b" }] }))
+    const pool = loadPool(id, { force: true })
+    assert.equal(pool.entryCount, 2)
+    assert.match(poolUnusableDetail(pool), /has 2 entries but none has a usable apiKey/)
+    rmSync(sub, { recursive: true })
+    writeFileSync(sub, "now a file")
+    loadPool(id)
+    assert.equal(pool.entryCount, 0)
+    assert.equal(pool.loadFailure?.code, "ENOTDIR")
+    assert.match(poolUnusableDetail(pool), /^is unreadable \(.*ENOTDIR/)
+    assert.doesNotMatch(poolUnusableDetail(pool), /entries/)
   } finally {
     process.env.ZAI_ACCOUNTS_DIR = work
   }
