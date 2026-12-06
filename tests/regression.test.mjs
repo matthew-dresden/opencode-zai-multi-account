@@ -105,44 +105,54 @@ test("setup announces every provisioned pool once with provider, poolSize, path"
 
 // --- lazy env tunables ---
 
-test("tunables are read lazily from env at use time", () => {
-  const prev = { ...process.env }
-  try {
-    process.env.ZAI_QUOTA_WAIT_DISABLED = "1"
-    assert.equal(config.quotaWaitEnabled(), false)
-    delete process.env.ZAI_QUOTA_WAIT_DISABLED
-    assert.equal(config.quotaWaitEnabled(), true)
+test("tunables are read lazily from env at use time", async () => {
+  // Every touched variable starts unset; withEnv restores the prior values
+  // (ZAI_MULTI_ACCOUNT_LOG included) afterwards.
+  await withEnv(
+    {
+      ZAI_QUOTA_WAIT_DISABLED: null,
+      ZAI_QUOTA_POLL_MS: null,
+      ZAI_QUOTA_WAIT_MAX_MS: null,
+      ZAI_MAX_RETRY_ATTEMPTS: null,
+      ZAI_ROTATE_COOLDOWN_MS: null,
+      ZAI_MULTI_ACCOUNT_LOG: null,
+    },
+    () => {
+      process.env.ZAI_QUOTA_WAIT_DISABLED = "1"
+      assert.equal(config.quotaWaitEnabled(), false)
+      delete process.env.ZAI_QUOTA_WAIT_DISABLED
+      assert.equal(config.quotaWaitEnabled(), true)
 
-    process.env.ZAI_QUOTA_POLL_MS = "777"
-    assert.equal(config.quotaPollMs(), 777)
-    delete process.env.ZAI_QUOTA_POLL_MS
-    assert.equal(config.quotaPollMs(), 300000)
+      process.env.ZAI_QUOTA_POLL_MS = "777"
+      assert.equal(config.quotaPollMs(), 777)
+      delete process.env.ZAI_QUOTA_POLL_MS
+      assert.equal(config.quotaPollMs(), 300000)
 
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = "12345"
-    assert.equal(config.quotaWaitMaxMs(), 12345)
-    delete process.env.ZAI_QUOTA_WAIT_MAX_MS
-    assert.equal(config.quotaWaitMaxMs(), 21600000)
+      process.env.ZAI_QUOTA_WAIT_MAX_MS = "12345"
+      assert.equal(config.quotaWaitMaxMs(), 12345)
+      delete process.env.ZAI_QUOTA_WAIT_MAX_MS
+      assert.equal(config.quotaWaitMaxMs(), 21600000)
 
-    process.env.ZAI_MAX_RETRY_ATTEMPTS = "3"
-    assert.equal(config.maxRetryAttempts(), 3)
-    delete process.env.ZAI_MAX_RETRY_ATTEMPTS
-    assert.equal(config.maxRetryAttempts(), 24)
+      process.env.ZAI_MAX_RETRY_ATTEMPTS = "3"
+      assert.equal(config.maxRetryAttempts(), 3)
+      delete process.env.ZAI_MAX_RETRY_ATTEMPTS
+      assert.equal(config.maxRetryAttempts(), 24)
 
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "987"
-    assert.equal(config.cooldownMs(), 987)
-    delete process.env.ZAI_ROTATE_COOLDOWN_MS
-    assert.equal(config.cooldownMs(), 60000)
+      process.env.ZAI_ROTATE_COOLDOWN_MS = "987"
+      assert.equal(config.cooldownMs(), 987)
+      delete process.env.ZAI_ROTATE_COOLDOWN_MS
+      assert.equal(config.cooldownMs(), 60000)
 
-    process.env.ZAI_MULTI_ACCOUNT_LOG = join(work, "redirected.log")
-    assert.equal(config.logPath(), join(work, "redirected.log"))
-    delete process.env.ZAI_MULTI_ACCOUNT_LOG
-    assert.equal(config.logPath(), null)
-  } finally {
-    for (const key of Object.keys(process.env)) {
-      if (!(key in prev)) delete process.env[key]
-    }
-    Object.assign(process.env, prev)
-  }
+      process.env.ZAI_MULTI_ACCOUNT_LOG = join(work, "redirected.log")
+      assert.equal(config.logPath(), join(work, "redirected.log"))
+      delete process.env.ZAI_MULTI_ACCOUNT_LOG
+      assert.equal(config.logPath(), null)
+    },
+  )
+})
+
+test("the lazy-tunables test restores pre-existing env: the suite log sink is still configured", () => {
+  assert.equal(config.logPath(), LOG)
 })
 
 // --- numeric env validation (fail fast, no silent defaults) ---
@@ -159,6 +169,13 @@ const NUMERIC_KNOBS = [
 ]
 const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc"]
 
+// A config failure must be the typed, named ConfigError (not a bare Error)
+// so callers and logs can tell it apart.
+function assertConfigError(err, label = "config error") {
+  assert.ok(err instanceof config.ConfigError, `${label}: must be a ConfigError instance, got ${err?.constructor?.name}`)
+  assert.equal(err.name, "ConfigError", `${label}: error name`)
+}
+
 const unsetAllKnobs = Object.fromEntries(NUMERIC_KNOBS.map((k) => [k.variable, null]))
 
 test("numeric getters throw a plugin-attributed error naming variable, value, validity and remediation for every invalid value", async () => {
@@ -173,6 +190,7 @@ test("numeric getters throw a plugin-attributed error naming variable, value, va
         }
         const label = `${getter} with ${variable}=${JSON.stringify(value)}`
         assert.ok(err instanceof Error, `${label} must throw`)
+        assertConfigError(err, label)
         assert.match(err.message, /^zai-multi-account: /, `${label}: plugin attribution`)
         assert.ok(err.message.includes(variable), `${label}: names the variable, got: ${err.message}`)
         assert.ok(err.message.includes(JSON.stringify(value)), `${label}: names the offending value, got: ${err.message}`)
@@ -189,6 +207,7 @@ test("the offending value is bounded: a leading prefix and a truncation marker s
     assert.throws(
       () => config.quotaPollMs(),
       (err) => {
+        assertConfigError(err, "truncated-value error")
         assert.ok(err.message.includes("ZAI_QUOTA_POLL_MS"), `names the variable, got: ${err.message}`)
         assert.ok(err.message.includes(`"${"x".repeat(10)}`), `keeps the leading chars of the JSON-quoted value, got: ${err.message}`)
         assert.ok(err.message.includes("...(truncated)"), `marks the truncation, got: ${err.message}`)
@@ -230,14 +249,20 @@ test("validateConfig passes with all numeric env unset and with all valid", asyn
 test("validateConfig throws for each knob when that knob alone is invalid", async () => {
   for (const { variable } of NUMERIC_KNOBS) {
     await withEnv({ ...unsetAllKnobs, [variable]: "-5" }, () => {
-      assert.throws(() => config.validateConfig(), (err) => err.message.includes(variable) && err.message.includes('"-5"'))
+      assert.throws(() => config.validateConfig(), (err) => {
+        assertConfigError(err, `validateConfig with ${variable}`)
+        return err.message.includes(variable) && err.message.includes('"-5"')
+      })
     })
   }
 })
 
 test("validateConfig fails on the first invalid knob in documented order", async () => {
   await withEnv({ ...unsetAllKnobs, ZAI_QUOTA_POLL_MS: "bad-poll", ZAI_ROTATE_COOLDOWN_MS: "bad-cooldown" }, () => {
-    assert.throws(() => config.validateConfig(), (err) => err.message.includes("ZAI_QUOTA_POLL_MS") && !err.message.includes("ZAI_ROTATE_COOLDOWN_MS"))
+    assert.throws(() => config.validateConfig(), (err) => {
+      assertConfigError(err, "validateConfig first-invalid")
+      return err.message.includes("ZAI_QUOTA_POLL_MS") && !err.message.includes("ZAI_ROTATE_COOLDOWN_MS")
+    })
   })
 })
 
@@ -247,7 +272,10 @@ test("setup() rejects before registering any hook when a numeric knob is invalid
       const { ctx, hooks } = makeCtx()
       await assert.rejects(
         () => mod.default.setup(ctx),
-        (err) => /^zai-multi-account: /.test(err.message) && err.message.includes(variable),
+        (err) => {
+          assertConfigError(err, `setup() with invalid ${variable}`)
+          return /^zai-multi-account: /.test(err.message) && err.message.includes(variable)
+        },
       )
       assert.equal(hooks.size, 0, `no hook may be registered when ${variable} is invalid`)
     })
@@ -259,7 +287,10 @@ test("setup() rejects before pool discovery when a numeric knob is invalid", asy
   await withEnv({ ...unsetAllKnobs, ZAI_MAX_RETRY_ATTEMPTS: "0" }, async () => {
     const before = readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === "zai-max-cfg-probe").length
     const { ctx } = makeCtx()
-    await assert.rejects(() => mod.default.setup(ctx), /ZAI_MAX_RETRY_ATTEMPTS/)
+    await assert.rejects(() => mod.default.setup(ctx), (err) => {
+      assertConfigError(err, "setup() pre-discovery")
+      return /ZAI_MAX_RETRY_ATTEMPTS/.test(err.message)
+    })
     const after = readLog().filter((l) => l.event === "plugin_loaded" && l.providerID === "zai-max-cfg-probe").length
     assert.equal(after, before, "an invalid knob must fail before any pool is announced")
   })

@@ -30,6 +30,7 @@ delete process.env.ZAI_QUOTA_WAIT_DISABLED
 
 const { pathOf } = await import("../src/pool.js")
 const mod = await import("../index.js")
+const { ConfigError } = await import("../src/config.js")
 
 function writePool(providerID, accounts) {
   const path = pathOf(providerID)
@@ -574,7 +575,12 @@ test("runtime retune to an invalid knob fails the auth path loudly and is logged
     await withEnv({ ZAI_QUOTA_WAIT_MAX_MS: "not-a-number" }, () =>
       assert.rejects(
         () => hooks.get("http.request").cb(reqEvent("zai-max-retune-auth")),
-        (err) => /^zai-multi-account: /.test(err.message) && err.message.includes("ZAI_QUOTA_WAIT_MAX_MS") && err.message.includes('"not-a-number"'),
+        (err) =>
+          err instanceof ConfigError &&
+          err.name === "ConfigError" &&
+          /^zai-multi-account: /.test(err.message) &&
+          err.message.includes("ZAI_QUOTA_WAIT_MAX_MS") &&
+          err.message.includes('"not-a-number"'),
       ),
     )
     const logged = readLog().filter((l) => l.event === "request_error" && l.scope === "resolve" && l.providerID === "zai-max-retune-auth").pop()
