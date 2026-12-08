@@ -1118,3 +1118,56 @@ test("limits: a valid document without an entry for the provider leaves it uncap
     await hooks.get("http.response").cb(resEvent(two, 200))
   })
 })
+
+test("limits: a replayed response event releases nothing - the cap is not softened", async () => {
+  writePool("zai-max-limreplay", [{ label: "r1", type: "plan", apiKey: "limrep-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limreplay.json", { version: 1, providers: { "zai-max-limreplay": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limreplay")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limreplay", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limreplay-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "precondition: the second request is held at the cap")
+
+    const firstResponse = resEvent(first, 200)
+    await hooks.get("http.response").cb(firstResponse) // the real response: handover admits the second
+    await held.promise
+    assert.equal(held.isSettled(), true, "the real response admits the held request")
+
+    // A REPLAY of the same response event for the same request object must
+    // release nothing.
+    const resumesBefore = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limreplay").length
+    await hooks.get("http.response").cb(firstResponse)
+    await settleTurns()
+    const resumesAfter = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limreplay").length
+    assert.equal(resumesAfter, resumesBefore, "a replayed response must release nothing")
+
+    // The cap is not softened: the third request is still HELD.
+    const third = reqEvent("zai-max-limreplay", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limreplay-s3")
+    const held3 = startRequest(third)
+    await settleTurns()
+    assert.equal(held3.isSettled(), false, "the replay must not have softened the cap: the third request stays held")
+
+    // State hygiene: the second request's real response hands the third in,
+    // then the third's response drains the slot.
+    await hooks.get("http.response").cb(resEvent(second, 200))
+    await held3.promise
+    assert.equal(held3.isSettled(), true)
+    await hooks.get("http.response").cb(resEvent(third, 200))
+  })
+})
+
+test("limits: a second setup() against an invalid document fails typed (the load refuses to start)", async () => {
+  const { ctx: ctx2 } = makeCtx()
+  const doc = join(work, "limits-setup-invalid.json")
+  writeFileSync(doc, JSON.stringify({ version: 2, providers: {} }))
+  utimesSync(doc, new Date(), new Date(Date.now() + 60000))
+  await withEnv({ ZAI_LIMITS_FILE: doc }, async () => {
+    const thrown = await rejectionOf(mod.default.setup(ctx2))
+    assert.ok(thrown instanceof ConfigError, `must be a ConfigError, got: ${thrown?.constructor?.name}`)
+    assert.ok(thrown.message.includes(doc), thrown.message)
+    assert.ok(thrown.message.includes("the zai limits document must carry version 1"), thrown.message)
+    assertAttributedOnce(thrown.message, "the setup refusal")
+  })
+})

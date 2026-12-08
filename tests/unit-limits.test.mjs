@@ -528,3 +528,55 @@ test("ProviderLimiter: the cap is re-read on every acquire - a raised cap admits
     limiter2.release(id)
   })
 })
+
+test("ProviderLimiter: a lowered cap converges - releases drain before any queued waiter is admitted", async () => {
+  const path = join(work, "limits-lim-converge.json")
+  const id = "zai-max-limconv"
+  const T = Date.now() + 540000
+  writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 2 } } }), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    await limiter.acquire(id) // inFlight 2 == cap 2
+    let firstSettled = false
+    let secondSettled = false
+    const w1 = limiter.acquire(id).then(() => { firstSettled = true }, () => { firstSettled = true })
+    const w2 = limiter.acquire(id).then(() => { secondSettled = true }, () => { secondSettled = true })
+    await settleTurns()
+    assert.equal(firstSettled, false, "precondition: the first waiter is queued")
+    assert.equal(secondSettled, false, "precondition: the second waiter is queued")
+    const holds = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === id)
+    assert.equal(holds.length, 2, "both waiters must be logged as held")
+
+    // Lower the cap to 1 while two are in flight and two waiters queued.
+    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 1 } } }), T + 1000)
+
+    // Release 1: 2 in flight > lowered cap 1 -> a pure decrement, NO admission
+    // (count-preserving handover would never drain to the lowered cap).
+    limiter.release(id)
+    await settleTurns()
+    assert.equal(firstSettled, false, "a release over the lowered cap must drain, not admit")
+    // Release 2: 1 in flight <= cap 1 -> the slot goes to the FIFO head.
+    limiter.release(id)
+    await w1
+    assert.equal(firstSettled, true, "the FIFO head is admitted once inFlight is within the lowered cap")
+    assert.equal(secondSettled, false, "exactly one waiter is admitted: no handover past the lowered cap")
+    const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === id)
+    assert.equal(resumes.length, 1, "exactly one limiter_resume under the lowered cap")
+
+    // A NEW acquire still holds: inFlight 1 == lowered cap 1.
+    let thirdSettled = false
+    const w3 = limiter.acquire(id).then(() => { thirdSettled = true }, () => { thirdSettled = true })
+    await settleTurns()
+    assert.equal(thirdSettled, false, "a new acquire queues at the lowered cap")
+
+    // Cleanup: hand the queued waiters in, then drain, so later tests start clean.
+    limiter.release(id)
+    await w2
+    assert.equal(secondSettled, true)
+    limiter.release(id)
+    await w3
+    assert.equal(thirdSettled, true)
+    limiter.release(id)
+  })
+})
