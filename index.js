@@ -40,6 +40,14 @@
 //     (an UNSET knob uses its documented default)
 //   - model profile enforcement on the wire body (bundled profiles get the
 //     final word on temperature/thinking/reasoning fields)
+//   - provider concurrency limits: the estate-rendered zai-limits.json
+//     document (ZAI_LIMITS_FILE, else <accounts dir>/zai-limits.json) caps
+//     each zai-max-* provider's in-flight requests. A missing document is
+//     the documented uncapped state (loud limits_missing log, once); a
+//     present-but-invalid or unreadable document fails fast (ConfigError at
+//     load and per request). At the cap, requests hold in a FIFO queue
+//     bounded by ZAI_QUOTA_WAIT_MAX_MS and are released by the correlated
+//     response (any status); the cap is never bypassed
 //   - structured JSONL logging of EVERY state transition, provider-tagged,
 //     keys masked to first4/last4 - never a full key
 //
@@ -51,13 +59,14 @@
 // http.request -> http.response pair; retry decisions (including
 // { retry: true, delay } overrides of the host default) are honored.
 //
-// The quota-wait, request-body, model-profile, pool, rotation, hold, config,
-// and log helpers live in src/ as dependency-free modules.
+// The quota-wait, request-body, model-profile, pool, rotation, hold,
+// limits, config, and log helpers live in src/ as dependency-free modules.
 import { PROVIDER_PREFIX, failFastMessage, validateConfig, quotaWaitEnabled, quotaWaitMaxMs, quotaPollMs, maxRetryAttempts, cooldownMs } from "./src/config.js"
 import { logLine, maskKey, pluginError, errText, isSubscriptionEndpoint, requestUrl } from "./src/log.js"
 import { discoverPoolProviders, getPool, loadPool, watchPool, disposeWatchers, pathOf, poolUnusableDetail } from "./src/pool.js"
 import { activeUsableIndex, advanceActive, cooldown, disable, earliestCoolingExpiry } from "./src/rotation.js"
 import { HoldStash, stashWaitMs, decideRetry } from "./src/holds.js"
+import { loadLimits, ProviderLimiter } from "./src/limits.js"
 import { withProfileBody } from "./src/request-body.js"
 import { hostOf, isAllowedHost } from "./src/host-allowlist.js"
 
@@ -132,6 +141,16 @@ export default {
     // discovery or any hook registration - instead of mid-request.
     validateConfig()
 
+    // The estate-rendered limits document: read (and announce) at load. A
+    // present-but-invalid or unreadable document throws here - the estate
+    // declared caps, and the plugin refuses to serve traffic uncapped when
+    // declared caps cannot be read. A missing document is the documented
+    // uncapped state (limits_missing logged once) and every load re-checks.
+    loadLimits({ force: true, announce: true })
+
+    // Per-provider in-flight concurrency enforcement over those caps.
+    const limiter = new ProviderLimiter()
+
     // Announce every provisioned pool at startup and watch it for edits.
     // Pools provisioned later announce on first use (lazy plugin_loaded).
     for (const providerID of discoverPoolProviders(PROVIDER_PREFIX)) {
@@ -189,6 +208,24 @@ export default {
         throw wrapped
       }
 
+      // --- limiter gate: the per-provider in-flight cap. Sits after the
+      // --- authorization is set and before the non-essential block. At the
+      // --- cap the request holds (bounded by ZAI_QUOTA_WAIT_MAX_MS); a
+      // --- refusal (budget exhausted, or a present-but-invalid limits
+      // --- document re-read) is loud, logged, and rethrown - the request
+      // --- is never issued past the cap.
+      const t0 = Date.now()
+      try {
+        await limiter.acquire(providerID)
+      } catch (err) {
+        logLine({ event: "request_error", providerID, scope: "limits", sessionID: event.sessionID, error: errText(err) })
+        throw err
+      }
+      // Mark the limiter slot before the body rewrite: WeakMap.set with an
+      // object key cannot throw, and this is what makes the release fire
+      // even if the non-essential block below fails.
+      pending.set(event.request, { idx, t0, slot: true })
+
       // --- non-essential: body-rewrite enhancement + correlation
       // --- bookkeeping. A failure here logs and proceeds with the
       // --- (already authenticated) request.
@@ -199,7 +236,9 @@ export default {
         if (enforced.input instanceof Request && enforced.input !== event.request) {
           event.request = enforced.input
         }
-        pending.set(event.request, { idx, t0: Date.now() })
+        // Re-set on the possibly-REPLACED request object (the body rewrite
+        // may swap it) so correlation and the limiter slot survive the swap.
+        pending.set(event.request, { idx, t0, slot: true })
         logLine({ event: "http.request", providerID, kind: event.kind, sessionID: event.sessionID, keyPrefix: maskKey(key), url: event.request.url })
       } catch (err) {
         logLine({ event: "hook_non_essential_failure", hook: "http.request", providerID, error: errText(err) })
@@ -209,6 +248,13 @@ export default {
     await ctx.session.hook("http.response", (event) => {
       const providerID = event.model?.providerID
       if (!owns(providerID)) return
+      // --- limiter release FIRST: plain map ops plus a log write that
+      // --- swallows internally, so it can never throw, and it MUST run
+      // --- even when the classification body below fails - that is why it
+      // --- sits before the guarded try. A response whose request was never
+      // --- seen (uncorrelated) releases nothing: no ghost releases.
+      const meta0 = pending.get(event.request)
+      if (meta0?.slot === true) limiter.release(providerID)
       // --- classification bookkeeping: entirely non-essential. Any failure
       // --- is logged and the response proceeds untouched.
       try {

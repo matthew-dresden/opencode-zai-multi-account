@@ -439,6 +439,7 @@ test("ProviderLimiter: a waiter past its budget is exhausted - rejected with the
     await limiter.acquire("zai-max-limbudget") // the slot
     const waiter = limiter.acquire("zai-max-limbudget") // queues with a 500ms deadline
     await settleTurns()
+    t.mock.timers.tick(500) // the deadline fires: the waiter is exhausted, never bypassed
     const thrown = await waiter.then(() => Promise.reject(new Error("the waiter must have been exhausted")), (err) => err)
     assert.ok(thrown instanceof Error)
     assertAttributedOnce(thrown.message, "thrown limiter-exhausted error")

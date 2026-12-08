@@ -27,8 +27,8 @@
 // document is estate-managed and read-only to this plugin, and the per-use
 // stat is the whole reload story.
 import { readFileSync, statSync } from "node:fs"
-import { ConfigError, limitsPath } from "./config.js"
-import { errText, logLine } from "./log.js"
+import { ConfigError, limitsPath, quotaWaitMaxMs } from "./config.js"
+import { errText, logLine, pluginError } from "./log.js"
 
 const REMEDIATION = "restore the document rendered by the estate's limits render"
 const ID_PATTERN_TEXT = "^[a-z0-9][a-z0-9_-]*$"
@@ -173,4 +173,78 @@ export function loadLimits({ force = false, announce = true } = {}) {
 export function capFor(providerID) {
   loadLimits()
   return state.caps.get(providerID)
+}
+
+// Per-provider in-flight concurrency enforcement over the loaded caps.
+//
+// acquire(providerID) re-reads the caps on EVERY call (one cheap stat),
+// so a limits-file edit applies to new acquires without a restart; an
+// unlisted provider or a missing document is uncapped and returns
+// immediately. Under the cap a slot is taken; at the cap the waiter joins
+// a FIFO queue carrying its own ZAI_QUOTA_WAIT_MAX_MS deadline - the
+// budget is accounted SEPARATELY from quota holds (a fresh budget per
+// limiter episode). On expiry the waiter is removed from the queue and
+// rejected with a plugin-attributed error: the cap is never bypassed.
+//
+// release(providerID) hands the slot directly to the FIFO head when one is
+// queued (a HANDOVER: inFlight unchanged, its deadline cleared) and
+// otherwise frees one slot; a release with no slot to give is a no-op that
+// never corrupts the counts (no ghost releases). A lowered cap never
+// cancels in-flight requests: they drain naturally, and only new acquires
+// compare against the lowered cap.
+export class ProviderLimiter {
+  constructor() {
+    this.inFlight = new Map() // providerID -> slots in use
+    this.queues = new Map() // providerID -> FIFO [{ resolve, reject, since, timer }]
+  }
+
+  async acquire(providerID) {
+    const cap = capFor(providerID)
+    if (cap === undefined) return // uncapped: unlisted provider, or missing document
+    const current = this.inFlight.get(providerID) || 0
+    if (current < cap) {
+      this.inFlight.set(providerID, current + 1)
+      return
+    }
+    const budgetMs = quotaWaitMaxMs()
+    const since = Date.now()
+    const waiter = { resolve: null, reject: null, since, timer: null }
+    const gate = new Promise((resolve, reject) => {
+      waiter.resolve = resolve
+      waiter.reject = reject
+    })
+    waiter.timer = setTimeout(() => {
+      const queue = this.queues.get(providerID)
+      const at = queue ? queue.indexOf(waiter) : -1
+      if (at !== -1) queue.splice(at, 1)
+      const waited = Date.now() - since
+      logLine({ event: "limiter_exhausted", providerID, cap, waited, budgetMs })
+      waiter.reject(
+        pluginError(
+          `provider "${providerID}" is at its concurrency cap of ${cap}; ` +
+            `waited ${waited}ms of the ${budgetMs}ms budget; refusing to bypass the provider cap`,
+        ),
+      )
+    }, budgetMs)
+    waiter.timer.unref?.() // never hold the process open for a waiter deadline
+    const queue = this.queues.get(providerID) ?? []
+    queue.push(waiter)
+    this.queues.set(providerID, queue)
+    logLine({ event: "limiter_hold", providerID, cap, inFlight: current, queueLength: queue.length, budgetMs })
+    return gate
+  }
+
+  release(providerID) {
+    const queue = this.queues.get(providerID)
+    if (queue && queue.length > 0) {
+      // Direct handover to the FIFO head: inFlight unchanged, deadline cleared.
+      const waiter = queue.shift()
+      clearTimeout(waiter.timer)
+      logLine({ event: "limiter_resume", providerID, waited: Date.now() - waiter.since })
+      waiter.resolve()
+      return
+    }
+    const current = this.inFlight.get(providerID) || 0
+    if (current > 0) this.inFlight.set(providerID, current - 1)
+  }
 }
