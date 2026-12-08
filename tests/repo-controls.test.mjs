@@ -401,3 +401,88 @@ describe("actionlint workflow reports on every pull request and runs a pinned, v
     assert.match(last, /run: \.\/actionlint -color\s*$/)
   })
 })
+
+const ciWorkflowPath = join(repoRoot, ".github/workflows/ci.yml")
+const mainValidationPath = join(repoRoot, ".github/workflows/main-validation.yml")
+
+/** Splits one named job's steps into raw text blocks, in order. */
+function stepsOfJob(workflow, jobName) {
+  const lines = topLevelBlock(workflow, "jobs")
+  const start = lines.findIndex((line) => line.trimEnd() === `  ${jobName}:`)
+  assert.notEqual(start, -1, `job ${jobName} missing`)
+  const end = lines.findIndex((line, index) => index > start && /^ {2}[^\s#]/.test(line))
+  const body = lines.slice(start + 1, end === -1 ? undefined : end).join("\n")
+  const stepsAt = body.search(/^ {4}steps:\s*$/m)
+  assert.notEqual(stepsAt, -1, `job ${jobName} has no steps`)
+  return body
+    .slice(stepsAt)
+    .split(/^ {6}- /m)
+    .slice(1)
+}
+
+/** A step's `run:` text with comment lines removed (comments before the next step trail the previous block). */
+function runText(step) {
+  return code(step.slice(step.search(/^\s+run:/m)).split("\n")).join("\n")
+}
+
+/** The step that installs gitleaks, or undefined. */
+function gitleaksInstallStep(steps) {
+  return steps.find((step) => /releases\/download\/[^\s]*gitleaks_/.test(step))
+}
+
+describe("main-validation installs the pinned, checksum-verified gitleaks before anything that runs npm pack", () => {
+  const ciVersion = (() => {
+    const install = gitleaksInstallStep(stepsOfJob(readFileSync(ciWorkflowPath, "utf8"), "build"))
+    assert.ok(install, "ci.yml build job has no gitleaks install step to derive the pinned version from")
+    const found = /gitleaks\/releases\/download\/v(\d+\.\d+\.\d+)\//.exec(install)
+    assert.ok(found, "ci.yml gitleaks install step has no versioned release URL")
+    return found[1]
+  })()
+
+  const steps = stepsOfJob(readFileSync(mainValidationPath, "utf8"), "validate")
+  const install = gitleaksInstallStep(steps)
+
+  test("the validate job has a gitleaks install step with shell: bash and set -euo pipefail", () => {
+    assert.ok(install, "validate job has no gitleaks install step")
+    assert.match(install, /shell: bash/)
+    assert.match(install, /set -euo pipefail/)
+  })
+
+  test("the install step is pinned to the same gitleaks version as ci.yml, for tarball and checksums", () => {
+    assert.ok(install, "validate job has no gitleaks install step")
+    const versions = [...install.matchAll(/gitleaks\/releases\/download\/v([^/\s]+)\//g)].map((found) => found[1])
+    assert.ok(versions.length >= 2, "expected both the tarball and the checksums file to be downloaded")
+    assert.deepEqual(
+      versions.filter((version) => version !== ciVersion),
+      [],
+      `every gitleaks download must be v${ciVersion}, the version ci.yml pins`,
+    )
+    assert.match(install, new RegExp(`gitleaks_${ciVersion.replaceAll(".", "\\.")}_checksums\\.txt`))
+    assert.match(install, new RegExp(`gitleaks_${ciVersion.replaceAll(".", "\\.")}_linux_x64\\.tar\\.gz`))
+  })
+
+  test("the tarball is verified with the checksums file via sha256sum -c before it is extracted or installed", () => {
+    assert.ok(install, "validate job has no gitleaks install step")
+    const lines = install.split("\n").map((line) => line.trim())
+    const verifyAt = lines.findIndex((line) => /checksums\.txt/.test(line) && /sha256sum -c -$/.test(line) && !/^curl/.test(line))
+    assert.notEqual(verifyAt, -1, "no line verifies the checksums file with sha256sum -c -")
+    const extractAt = lines.findIndex((line) => line.startsWith("tar "))
+    const installAt = lines.findIndex((line) => /^sudo install .*\/usr\/local\/bin\/gitleaks$/.test(line))
+    assert.notEqual(extractAt, -1, "extraction step missing")
+    assert.notEqual(installAt, -1, "install into /usr/local/bin missing")
+    assert.ok(verifyAt < extractAt, "checksum must be verified before extraction")
+    assert.ok(extractAt < installAt, "extraction must come before install")
+  })
+
+  test("the install step comes before every step that runs npm pack or check-tarball", () => {
+    assert.ok(install, "validate job has no gitleaks install step")
+    const installAt = steps.indexOf(install)
+    const packers = steps
+      .map((step, index) => ({ step, index }))
+      .filter(({ step }) => /^\s+run:/m.test(step) && /(npm pack|check-tarball)/.test(runText(step)))
+    assert.ok(packers.length >= 2, "expected the npm pack step and the check-tarball step to be found")
+    for (const { index, step } of packers) {
+      assert.ok(installAt < index, `gitleaks install must precede: ${step.split("\n")[0]}`)
+    }
+  })
+})
