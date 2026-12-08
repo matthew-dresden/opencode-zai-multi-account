@@ -44,6 +44,9 @@ document is read, validated, and enforced at runtime.
   short-circuits the read when the mtime is unchanged, the path is
   unchanged, and the load is not forced - so edits apply to new requests
   without a restart and the per-request re-check costs one stat.
+- `release` performs the same one-stat cap re-read as `acquire` (inside a
+  guarded read - see the enforcement semantics for what an unreadable cap
+  does there).
 
 ## Refusals (grammar and readability)
 
@@ -90,11 +93,18 @@ document is read, validated, and enforced at runtime.
 - One `ProviderLimiter` per plugin setup; per-provider in-flight
   concurrency semaphores over the loaded caps.
 - `acquire(providerID)` re-reads the cap on every call (a limits-file edit
-  applies to new acquires). Uncapped providers (no entry, or missing
-  document) acquire immediately.
-- Under the cap: a slot is taken. At the cap: the waiter joins a FIFO
-  queue (`limiter_hold` logged with providerID, cap, inFlight,
-  queueLength, budgetMs) and waits on its promise.
+  applies to new acquires) and resolves to a boolean: `true` when it TOOK a
+  slot (a counted admission, or an admission of a queued waiter), `false`
+  when the provider is uncapped (no entry, or missing document). An
+  uncapped acquire counts nothing, so its response releases nothing.
+- The queue is strictly FIFO. Every acquire first drains the queue under
+  the fresh cap (admitting queued waiters in order while the provider is
+  uncapped or inFlight is below the cap), then takes a free slot only
+  while inFlight is BELOW the cap and nobody is queued; a new acquire never
+  takes a slot ahead of a waiter. At the cap the waiter joins the queue
+  (`limiter_hold` logged with providerID, cap, inFlight, queueLength,
+  budgetMs) and waits on its promise. A cap raised while waiters are
+  queued therefore releases them on the next release or the next acquire.
 - Each waiter carries a deadline `setTimeout(ZAI_QUOTA_WAIT_MAX_MS)`
   (unref'd). On expiry the waiter is removed from the queue, `limiter_exhausted`
   is logged (providerID, cap, waited, budgetMs), and the waiter is rejected
@@ -102,18 +112,35 @@ document is read, validated, and enforced at runtime.
   cap, the waited ms, the budget ms, and "refusing to bypass the provider
   cap". The budget is accounted SEPARATELY from quota holds: a fresh
   budget per limiter episode.
-- `release(providerID)`: if a waiter is queued, the FIFO head receives a
-  direct HANDOVER (inFlight unchanged, its timer cleared, `limiter_resume`
-  logged with providerID and waited); otherwise one slot is freed. A
-  release with no slot to give is a no-op that never corrupts the counts
-  (no ghost releases).
+- `release(providerID)` re-reads the CURRENT cap, then:
+  - inFlight above the cap (a lowered cap): the slot is freed and nobody is
+    admitted (convergence toward the lowered cap);
+  - otherwise, with a slot to give (inFlight > 0): the FIFO head receives a
+    direct HANDOVER (inFlight unchanged, its timer cleared, `limiter_resume`
+    logged with providerID and waited); with an empty queue the slot is
+    freed;
+  - then, still within the cap, the queue drains in FIFO order while the
+    provider is uncapped or inFlight is below the cap (each admission
+    counts a slot and logs `limiter_resume`).
+  A release with no slot to give admits nothing by handover and never
+  corrupts the counts (no ghost releases).
 - A lowered cap never cancels in-flight requests: releases DRAIN toward it
   (a release when inFlight exceeds the cap frees its slot instead of
   handing it to a queued waiter, so the count converges to the lowered cap
-  under sustained queue pressure), and only acquires and releases at or
-  under the cap admit; a raised cap applies to new acquires immediately.
-  release never throws: an unreadable cap (present-but-invalid document)
-  drains conservatively - no admission on an unknown cap.
+  under sustained queue pressure). Admission only ever happens while
+  inFlight is below the cap (an acquire queues AT the cap), or on a
+  release that leaves inFlight at or below the cap (a handover keeps
+  inFlight unchanged, so it is at most the cap); a raised cap applies to
+  new acquires immediately and releases queued waiters on the next release
+  or acquire.
+- `release` never throws. It re-reads the cap inside a guarded read; an
+  unreadable cap (a present-but-invalid document, or any unexpected
+  failure of the re-read) drains conservatively - the slot is freed, no
+  waiter is admitted on an unknown cap - and logs
+  `limiter_release_cap_unreadable` with fixed fields only (`providerID`,
+  `cause`: `config_error` for the expected document refusal, `unexpected`
+  otherwise; never document content). Queued waiters then wait for the
+  next release or acquire under a readable cap.
 - No periodic timers: the only timers are the unref'd waiter deadlines,
   cleared on release or flight.
 
@@ -123,15 +150,20 @@ document is read, validated, and enforced at runtime.
   non-essential body-rewrite block, `await limiter.acquire(providerID)`;
   a throw is logged as `request_error` with `scope: "limits"` and
   rethrown. Immediately after a successful acquire the pending entry is
-  set with `{ idx, t0, slot: true }` - and re-set on the possibly-REPLACED
-  request object after the body rewrite - so correlation and the slot
-  survive the swap.
+  set with `{ idx, t0, slot }`, where `slot` is the boolean `acquire`
+  returned (false for an uncapped acquire) - and re-set on the
+  possibly-REPLACED request object after the body rewrite - so correlation
+  and the slot survive the swap.
 - `http.response`: FIRST thing after the owns() check, the pending entry
   is read and, when it carries `slot: true`, `limiter.release(providerID)`
   runs - before the guarded classification body, so it happens even when
-  classification throws. Release may never throw (plain map ops plus a
-  log write that swallows internally). A response whose request was never
-  seen releases nothing (no ghost releases). The retry hook is untouched.
+  classification throws. Release never throws: it re-reads the cap inside
+  a guarded read, and an unreadable cap drains conservatively and logs.
+  The slot flag is CONSUMED on release (the entry itself is kept for
+  classification), so a replayed response event for the same request
+  releases nothing. A response whose request was never seen, or whose
+  acquire took no slot (uncapped), releases nothing (no ghost releases).
+  The retry hook is untouched.
 - Dispose adds nothing new.
 
 ## Known limitation (disclosed)
@@ -153,6 +185,8 @@ Structured JSONL, provider-tagged, house style:
 - `limiter_hold` { providerID, cap, inFlight, queueLength, budgetMs }
 - `limiter_resume` { providerID, waited }
 - `limiter_exhausted` { providerID, cap, waited, budgetMs }
+- `limiter_release_cap_unreadable` { providerID, cause } - a release could
+  not read the cap and drained conservatively
 - `request_error` with `scope: "limits"` on the thrown path
 
 ## Environment

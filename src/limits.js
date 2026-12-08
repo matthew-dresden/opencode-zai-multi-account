@@ -23,7 +23,7 @@
 // that a parse/grammar failure (and an unreadable read) leaves the cached
 // mtime at 0 so the next request re-attempts and re-throws: an unreadable
 // READ is never cached. No periodic timers: a document edit applies on the
-// next load call (every acquire re-checks). No fs.watch: the limits
+// next load call (every acquire and every release re-checks). No fs.watch: the limits
 // document is estate-managed and read-only to this plugin, and the per-use
 // stat is the whole reload story.
 import { readFileSync, statSync } from "node:fs"

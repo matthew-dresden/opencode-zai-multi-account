@@ -217,11 +217,21 @@ separately from quota holds. When the budget expires, the waiter is removed
 from the queue and rejected with a plugin-attributed error - the cap is
 never bypassed. The correlated `http.response` releases the slot on any
 response status; a queued waiter receives the slot directly (FIFO handover).
-A response whose request was never seen releases nothing. Caps are re-read
-on every request: a lowered cap never cancels in-flight requests - releases
-drain toward the lowered cap (a release over the lowered cap frees its slot
-instead of handing it to a queued waiter) and only acquires and releases at
-or under the cap admit; a raised cap applies to new acquires immediately.
+A response whose request was never seen releases nothing, and neither does
+the response of a request admitted while the provider was uncapped (no
+entry, or the document missing): that acquire took no slot. The slot is
+consumed on release, so a replayed response event for the same request
+releases nothing. The queue is strictly FIFO: a new request never takes a
+free slot ahead of a waiter. Caps are re-read on every acquire and release:
+a lowered cap never cancels in-flight requests - releases drain toward the
+lowered cap (a release over the lowered cap frees its slot instead of
+handing it to a queued waiter); a request is admitted directly only while
+in-flight is below the cap (it queues at the cap), and a release hands
+over only while in-flight is at or below the cap. A raised cap applies to
+new acquires immediately and releases queued waiters on the next release or
+acquire. A release that cannot read the cap (the document went invalid)
+never throws: it frees the slot, admits nobody, and logs
+`limiter_release_cap_unreadable`.
 
 The release rides the host's `http.request` -> `http.response` pair
 (verified on 2.3.2: request identity is preserved across the pair). A slot
@@ -240,7 +250,7 @@ one line per state transition, provider-tagged:
 `hold_exhausted`, `request_error`, plus `correlation_miss`,
 `pool_perms_warning`, `hook_non_essential_failure`, and `body` lines, and
 the limits events `limits_loaded`, `limits_missing`, `limiter_hold`,
-`limiter_resume`, and `limiter_exhausted`.
+`limiter_resume`, `limiter_exhausted`, and `limiter_release_cap_unreadable`.
 Pool-file trouble is never silent. Fields per event (all carry the provider
 where one applies; none carries key material):
 
@@ -257,6 +267,7 @@ where one applies; none carries key material):
 | `limiter_hold` | `providerID`, `cap`, `inFlight`, `queueLength`, `budgetMs` | the request is queued at the provider's concurrency cap, bounded by the budget |
 | `limiter_resume` | `providerID`, `waited` | a released slot was handed to the queued waiter |
 | `limiter_exhausted` | `providerID`, `cap`, `waited`, `budgetMs` | the waiter's budget expired; the request is rejected, the cap is never bypassed |
+| `limiter_release_cap_unreadable` | `providerID`, `cause` | a response's release could not read the cap (`cause` is `config_error` for an invalid/unreadable limits document, `unexpected` otherwise); the slot was freed and no waiter was admitted. Never carries document content |
 
 Key material appears ONLY masked to its first 4 and last 4 characters
 (`supe...9999`); shorter material is fully masked. Never a full key.
