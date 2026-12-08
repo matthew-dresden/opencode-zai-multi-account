@@ -429,8 +429,12 @@ test("403 across the whole pool: retry surfaces the error, then the request path
 
 // --- 429 cooldown + Retry-After hold-and-resume ---
 
-test("429 on a coding endpoint: cooldown, stash hold from Retry-After, decision delay, then rotation", async () => {
+test("429 on a coding endpoint: cooldown, stash hold from Retry-After, decision delay, then rotation", async (t) => {
   writePool("zai-max-rot429", [{ label: "t1", apiKey: "rot4-key-alpha-001" }, { label: "t2", apiKey: "rot4-key-beta-0002" }])
+  // The clock is frozen (Date only; no timers to tick in this flow): the
+  // cooldown set at the 429 cannot expire before the next request, so the
+  // rotation assertion is deterministic (AzDO #2980 flake 2).
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 })
   const event = reqEvent("zai-max-rot429")
   await hooks.get("http.request").cb(event)
   assert.equal(event.request.headers.get("authorization"), "Bearer rot4-key-alpha-001")
@@ -465,8 +469,12 @@ test("429 with no Retry-After stashes the configured poll interval", async () =>
   assert.equal(started.source, "poll")
 })
 
-test("non-coding 429: key cooldowns and rotates but the hold machinery stays out (host default)", async () => {
+test("non-coding 429: key cooldowns and rotates but the hold machinery stays out (host default)", async (t) => {
   writePool("zai-max-gate", [{ label: "g1", apiKey: "gate-key-alpha-01" }, { label: "g2", apiKey: "gate-key-beta-0002" }])
+  // The clock is frozen (Date only): the cooldown set at the 429 cannot
+  // expire before the next request, so the rotation assertion is
+  // deterministic (AzDO #2980 flake 2).
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 })
   const event = reqEvent("zai-max-gate", NON_CODING_URL)
   await hooks.get("http.request").cb(event)
   await hooks.get("http.response").cb(resEvent(event, 429))
@@ -577,13 +585,32 @@ test("ZAI_MAX_RETRY_ATTEMPTS tightens the attempt bound", async () => {
   }
 })
 
-// --- all-keys-cooling request hold (real, tiny) ---
+// --- all-keys-cooling request hold (mocked clock; no real sleeps) ---
 
-test("all keys cooling: the request holds until cooldown expiry and never goes out unauthenticated", async () => {
+// Runs a hook promise concurrently with a mock-timer tick loop: the
+// in-hook hold sleeps on setTimeout, so the mocked clock must advance
+// while the hook is pending. The loop ticks 5ms at a time and pumps the
+// event loop with setImmediate until the hook settles (bounded guard,
+// never a sleep, never a retry).
+async function settleHookUnderMockedClock(t, hookPromise) {
+  let settled = false
+  hookPromise.then(() => { settled = true }, () => { settled = true })
+  let guard = 0
+  while (!settled) {
+    guard += 1
+    if (guard > 10000) throw new Error("hook never settled under the mocked clock")
+    t.mock.timers.tick(5)
+    await new Promise((r) => setImmediate(r))
+  }
+}
+
+test("all keys cooling: the request holds until cooldown expiry and never goes out unauthenticated", async (t) => {
   writePool("zai-max-coolhold", [{ label: "h1", apiKey: "cool-key-alpha-01" }])
-  process.env.ZAI_ROTATE_COOLDOWN_MS = "60"
-  process.env.ZAI_QUOTA_POLL_MS = "5"
-  try {
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60", ZAI_QUOTA_POLL_MS: "5" }, async () => {
+    // The whole flow runs on the mocked clock (writePool stayed on the real
+    // clock: mtimes do not care): the cooldown set at the 429 and the
+    // in-hook hold both advance only via tick, deterministically.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-coolhold", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cool-sess")
     await hooks.get("http.request").cb(event)
     assert.equal(event.request.headers.get("authorization"), "Bearer cool-key-alpha-01")
@@ -594,36 +621,35 @@ test("all keys cooling: the request holds until cooldown expiry and never goes o
 
     // The re-issue arrives while the only key is still cooling (60ms
     // cooldown): the hook must hold (latency) and then go out authenticated.
+    // Elapsed measures MOCKED time: the hold covers the full cooldown
+    // window, exactly.
     const reissue = reqEvent("zai-max-coolhold", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cool-sess")
-    const t0 = Date.now()
-    await hooks.get("http.request").cb(reissue)
-    const elapsed = Date.now() - t0
-    assert.ok(elapsed >= 25, `all-cooling request must hold past the 5ms stash (cooldown 60ms), saw ${elapsed}ms`)
-    assert.ok(elapsed < 5000, "hold must not run away")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    await held
+    const elapsed = Date.now() - 1000000
+    assert.ok(elapsed >= 60, `all-cooling request must hold the full 60ms cooldown, saw ${elapsed}ms of mocked time`)
     assert.equal(reissue.request.headers.get("authorization"), "Bearer cool-key-alpha-01")
     const holdStart = readLog().filter((l) => l.event === "hold_start" && l.providerID === "zai-max-coolhold" && l.reason === "all-keys-cooling")
     assert.ok(holdStart.length >= 1, "the in-request hold must be logged")
     const resumed = readLog().filter((l) => l.event === "hold_resume" && l.providerID === "zai-max-coolhold" && l.reason === "cooldown-expired")
     assert.ok(resumed.length >= 1, "the hold resume must be logged")
-  } finally {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "40"
-    process.env.ZAI_QUOTA_POLL_MS = "10"
-  }
+  })
 })
 
-test("all keys cooling past the budget: the request fails fast naming the state and next usable time", async () => {
+test("all keys cooling past the budget: the request fails fast naming the state and next usable time", async (t) => {
   writePool("zai-max-coolcap", [{ label: "x1", apiKey: "coolcap-key-alph" }])
-  process.env.ZAI_ROTATE_COOLDOWN_MS = "60000"
-  process.env.ZAI_QUOTA_WAIT_MAX_MS = "25"
-  try {
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-coolcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cap2-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
 
     const reissue = reqEvent("zai-max-coolcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cap2-sess")
-    const t0 = Date.now()
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
     await assert.rejects(
-      hooks.get("http.request").cb(reissue),
+      held,
       (err) => {
         assert.match(err.message, /zai-multi-account:/)
         assert.match(err.message, /all keys cooling down/)
@@ -632,25 +658,27 @@ test("all keys cooling past the budget: the request fails fast naming the state 
         return true
       },
     )
-    assert.ok(Date.now() - t0 < 2000, "budget exhaustion must bind near the 25ms cap")
+    const elapsed = Date.now() - 1000000
+    assert.ok(elapsed >= 25, `budget exhaustion must bind at the 25ms cap, saw ${elapsed}ms of mocked time`)
     assert.equal(reissue.request.headers.get("authorization"), null)
-  } finally {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "40"
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = "100000"
-  }
+  })
 })
 
 // --- guarded hooks + observability ---
 
-test("budget exhaustion reports each knob's own value in the error and in the hold_exhausted log line", async () => {
+test("budget exhaustion reports each knob's own value in the error and in the hold_exhausted log line", async (t) => {
   writePool("zai-max-knobvals", [{ label: "x1", apiKey: "knobvals-key-alph" }])
   // Four distinct values, so a knob read in the wrong place cannot pass.
   await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "7", ZAI_QUOTA_POLL_MS: "11" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
 
-    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")))
+    const reissue = reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    const thrown = await rejectionOf(held)
     assertAttributedOnce(thrown.message, "thrown hold-exhausted error")
     assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 7\); refusing/)
     const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-knobvals").pop()
@@ -677,15 +705,20 @@ test("the hold-attempt bound is ZAI_MAX_RETRY_ATTEMPTS: a bound below one attemp
   })
 })
 
-test("the hold-attempt boundary is exclusive: a bound of 1 allows exactly one hold, then refuses on the second attempt", async () => {
+test("the hold-attempt boundary is exclusive: a bound of 1 allows exactly one hold, then refuses on the second attempt", async (t) => {
   writePool("zai-max-attemptone", [{ label: "o1", apiKey: "attempt-key-beta-2" }])
   // Cooldown far outlasts the test and the wait cap is small, so the first attempt holds the 25ms cap and the
   // second attempt is refused. A >= bound would refuse at once with "held 0ms ... across 1 hold attempts".
+  // The clock is mocked: the hold's 25ms sleep advances only via tick.
   await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "600000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "1" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
-    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")))
+    const reissue = reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    const thrown = await rejectionOf(held)
     assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 1\); refusing/)
     const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-attemptone").pop()
     assert.equal(logged.holdAttempts, 2)
