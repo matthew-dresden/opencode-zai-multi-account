@@ -186,12 +186,18 @@ export function capFor(providerID) {
 // limiter episode). On expiry the waiter is removed from the queue and
 // rejected with a plugin-attributed error: the cap is never bypassed.
 //
-// release(providerID) hands the slot directly to the FIFO head when one is
-// queued (a HANDOVER: inFlight unchanged, its deadline cleared) and
-// otherwise frees one slot; a release with no slot to give is a no-op that
-// never corrupts the counts (no ghost releases). A lowered cap never
+// release(providerID) re-reads the CURRENT cap and converges: while
+// inFlight exceeds the cap (a lowered cap with a non-empty queue), a
+// release is a pure decrement - admitting the FIFO head would be
+// count-preserving and never drain to the lowered cap; once inFlight is
+// within the cap (or the provider is uncapped), the slot goes directly to
+// the FIFO head (a HANDOVER: inFlight unchanged, its deadline cleared),
+// otherwise one slot is freed. A release with no slot to give is a no-op
+// that never corrupts the counts (no ghost releases). A lowered cap never
 // cancels in-flight requests: they drain naturally, and only new acquires
-// compare against the lowered cap.
+// and releases compare against the lowered cap. release never throws: an
+// unreadable cap (present-but-invalid document) drains conservatively - no
+// admission on an unknown cap.
 export class ProviderLimiter {
   constructor() {
     this.inFlight = new Map() // providerID -> slots in use
@@ -235,6 +241,25 @@ export class ProviderLimiter {
   }
 
   release(providerID) {
+    let cap
+    try {
+      cap = capFor(providerID) // a fresh stat: the same cost class as acquire
+    } catch {
+      // A present-but-invalid document refuses all new traffic at acquire;
+      // release may never throw (the pinned hook contract), so an
+      // unreadable cap drains conservatively - no admission on an unknown cap.
+      const current = this.inFlight.get(providerID) || 0
+      if (current > 0) this.inFlight.set(providerID, current - 1)
+      return
+    }
+    const current = this.inFlight.get(providerID) || 0
+    if (cap !== undefined && current > cap) {
+      // Lowered-cap convergence: the release drains one slot instead of
+      // admitting - a count-preserving handover would keep inFlight above
+      // the lowered cap forever.
+      if (current > 0) this.inFlight.set(providerID, current - 1)
+      return
+    }
     const queue = this.queues.get(providerID)
     if (queue && queue.length > 0) {
       // Direct handover to the FIFO head: inFlight unchanged, deadline cleared.
@@ -244,7 +269,6 @@ export class ProviderLimiter {
       waiter.resolve()
       return
     }
-    const current = this.inFlight.get(providerID) || 0
     if (current > 0) this.inFlight.set(providerID, current - 1)
   }
 }

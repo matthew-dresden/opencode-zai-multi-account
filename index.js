@@ -252,9 +252,15 @@ export default {
       // --- swallows internally, so it can never throw, and it MUST run
       // --- even when the classification body below fails - that is why it
       // --- sits before the guarded try. A response whose request was never
-      // --- seen (uncorrelated) releases nothing: no ghost releases.
+      // --- seen (uncorrelated) releases nothing: no ghost releases. The
+      // --- slot is marked consumed on release, so a REPLAYED response
+      // --- event for the same request object releases nothing twice - the
+      // --- cap is never softened. The entry itself is kept: the
+      // --- classification body below still reads idx/t0 for durations and
+      // --- key prefixes.
       const meta0 = pending.get(event.request)
       if (meta0?.slot === true) limiter.release(providerID)
+      if (meta0) meta0.slot = false
       // --- classification bookkeeping: entirely non-essential. Any failure
       // --- is logged and the response proceeds untouched.
       try {

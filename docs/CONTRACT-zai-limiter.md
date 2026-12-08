@@ -25,7 +25,10 @@ document is read, validated, and enforced at runtime.
   with `zai-max-` and match `^[a-z0-9][a-z0-9_-]*$`.
 - Every entry is a JSON object carrying exactly one key,
   `max_concurrent_requests`, whose value is an integer from 1 to 256.
-- Example (the estate's committed example document, byte-exact):
+- Example (the estate's committed example document
+  `config/limits/zai-limits.example.json`; content-identical - shown on one
+  line here, while the estate's committed bytes are 2-space-indented with a
+  trailing newline):
 
   ```json
   { "version": 1, "providers": { "zai-max-1": { "max_concurrent_requests": 16 } } }

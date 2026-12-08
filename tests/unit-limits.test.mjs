@@ -512,7 +512,9 @@ test("ProviderLimiter: the cap is re-read on every acquire - a raised cap admits
     limiter.release(id)
 
     // Lower the cap back to 1 while two are in flight: neither is cancelled;
-    // they drain naturally and a third acquire queues.
+    // they drain naturally and a third acquire queues. Releases converge:
+    // the first release drains (2 > 1), the second hands the slot to the
+    // queued waiter (1 <= 1).
     writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 2 } } }), T + 2000)
     const limiter2 = new ProviderLimiter()
     await limiter2.acquire(id)
@@ -522,9 +524,12 @@ test("ProviderLimiter: the cap is re-read on every acquire - a raised cap admits
     const p3 = limiter2.acquire(id).then(() => { third = true }, () => { third = true })
     await settleTurns()
     assert.equal(third, false, "cap lowered to 1: the third acquire queues")
-    limiter2.release(id) // handover
+    limiter2.release(id) // 2 in flight > cap 1: drain, no admission
+    await settleTurns()
+    assert.equal(third, false, "a release over the lowered cap drains instead of admitting")
+    limiter2.release(id) // 1 in flight <= cap 1: handover to the queue head
     await p3
-    assert.equal(third, true, "the in-flight requests were never cancelled")
+    assert.equal(third, true, "the in-flight requests were never cancelled; the queue resumes within the cap")
     limiter2.release(id)
   })
 })
