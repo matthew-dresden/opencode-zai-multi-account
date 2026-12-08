@@ -1035,14 +1035,24 @@ test("limits: an uncorrelated stranger response releases nothing - the held requ
   })
 })
 
-test("limits: a held request past ZAI_QUOTA_WAIT_MAX_MS rejects with the attributed limiter error", async () => {
+test("limits: a held request past ZAI_QUOTA_WAIT_MAX_MS rejects with the attributed limiter error", async (t) => {
   writePool("zai-max-limbudget2", [{ label: "b1", type: "plan", apiKey: "limbud-key-alpha-1" }])
   const limitsPath = writeLimitsDoc("limits-limbudget2.json", { version: 1, providers: { "zai-max-limbudget2": { max_concurrent_requests: 1 } } })
   await withEnv({ ZAI_LIMITS_FILE: limitsPath, ZAI_QUOTA_WAIT_MAX_MS: "5" }, async () => {
+    // The limiter deadline is an unref'd timer by contract (it must never
+    // hold the process open), so the test drives it on the mocked clock
+    // instead of relying on it to keep the event loop alive.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const first = reqEvent("zai-max-limbudget2")
     await hooks.get("http.request").cb(first)
     const second = reqEvent("zai-max-limbudget2", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limbudget2-s2")
-    const thrown = await rejectionOf(hooks.get("http.request").cb(second))
+    const rejected = hooks.get("http.request").cb(second)
+    await settleTurns()
+    const holdLog = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-limbudget2")
+    assert.equal(holdLog.length, 1, "the second request must be held, not rejected at once")
+    assert.equal(holdLog[0].budgetMs, 5)
+    t.mock.timers.tick(5) // the budget expires on the mocked clock
+    const thrown = await rejectionOf(rejected)
     assertAttributedOnce(thrown.message, "thrown limiter-exhausted error")
     assert.match(thrown.message, /is at its concurrency cap/)
     assert.match(thrown.message, /refusing to bypass the provider cap/)
