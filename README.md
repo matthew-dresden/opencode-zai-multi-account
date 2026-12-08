@@ -218,8 +218,10 @@ from the queue and rejected with a plugin-attributed error - the cap is
 never bypassed. The correlated `http.response` releases the slot on any
 response status; a queued waiter receives the slot directly (FIFO handover).
 A response whose request was never seen releases nothing. Caps are re-read
-on every request: a lowered cap never cancels in-flight requests (they drain
-naturally), and a raised cap applies to new acquires immediately.
+on every request: a lowered cap never cancels in-flight requests - releases
+drain toward the lowered cap (a release over the lowered cap frees its slot
+instead of handing it to a queued waiter) and only acquires and releases at
+or under the cap admit; a raised cap applies to new acquires immediately.
 
 The release rides the host's `http.request` -> `http.response` pair
 (verified on 2.3.2: request identity is preserved across the pair). A slot

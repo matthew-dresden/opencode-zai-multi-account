@@ -107,9 +107,13 @@ document is read, validated, and enforced at runtime.
   logged with providerID and waited); otherwise one slot is freed. A
   release with no slot to give is a no-op that never corrupts the counts
   (no ghost releases).
-- A lowered cap never cancels in-flight requests: they drain naturally;
-  only new acquires compare against the lowered cap. A raised cap applies
-  to new acquires immediately.
+- A lowered cap never cancels in-flight requests: releases DRAIN toward it
+  (a release when inFlight exceeds the cap frees its slot instead of
+  handing it to a queued waiter, so the count converges to the lowered cap
+  under sustained queue pressure), and only acquires and releases at or
+  under the cap admit; a raised cap applies to new acquires immediately.
+  release never throws: an unreadable cap (present-but-invalid document)
+  drains conservatively - no admission on an unknown cap.
 - No periodic timers: the only timers are the unref'd waiter deadlines,
   cleared on release or flight.
 
