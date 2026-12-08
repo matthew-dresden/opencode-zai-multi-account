@@ -429,8 +429,12 @@ test("403 across the whole pool: retry surfaces the error, then the request path
 
 // --- 429 cooldown + Retry-After hold-and-resume ---
 
-test("429 on a coding endpoint: cooldown, stash hold from Retry-After, decision delay, then rotation", async () => {
+test("429 on a coding endpoint: cooldown, stash hold from Retry-After, decision delay, then rotation", async (t) => {
   writePool("zai-max-rot429", [{ label: "t1", apiKey: "rot4-key-alpha-001" }, { label: "t2", apiKey: "rot4-key-beta-0002" }])
+  // The clock is frozen (Date only; no timers to tick in this flow): the
+  // cooldown set at the 429 cannot expire before the next request, so the
+  // rotation assertion is deterministic (AzDO #2980 flake 2).
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 })
   const event = reqEvent("zai-max-rot429")
   await hooks.get("http.request").cb(event)
   assert.equal(event.request.headers.get("authorization"), "Bearer rot4-key-alpha-001")
@@ -465,8 +469,12 @@ test("429 with no Retry-After stashes the configured poll interval", async () =>
   assert.equal(started.source, "poll")
 })
 
-test("non-coding 429: key cooldowns and rotates but the hold machinery stays out (host default)", async () => {
+test("non-coding 429: key cooldowns and rotates but the hold machinery stays out (host default)", async (t) => {
   writePool("zai-max-gate", [{ label: "g1", apiKey: "gate-key-alpha-01" }, { label: "g2", apiKey: "gate-key-beta-0002" }])
+  // The clock is frozen (Date only): the cooldown set at the 429 cannot
+  // expire before the next request, so the rotation assertion is
+  // deterministic (AzDO #2980 flake 2).
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 })
   const event = reqEvent("zai-max-gate", NON_CODING_URL)
   await hooks.get("http.request").cb(event)
   await hooks.get("http.response").cb(resEvent(event, 429))
@@ -577,13 +585,32 @@ test("ZAI_MAX_RETRY_ATTEMPTS tightens the attempt bound", async () => {
   }
 })
 
-// --- all-keys-cooling request hold (real, tiny) ---
+// --- all-keys-cooling request hold (mocked clock; no real sleeps) ---
 
-test("all keys cooling: the request holds until cooldown expiry and never goes out unauthenticated", async () => {
+// Runs a hook promise concurrently with a mock-timer tick loop: the
+// in-hook hold sleeps on setTimeout, so the mocked clock must advance
+// while the hook is pending. The loop ticks 5ms at a time and pumps the
+// event loop with setImmediate until the hook settles (bounded guard,
+// never a sleep, never a retry).
+async function settleHookUnderMockedClock(t, hookPromise) {
+  let settled = false
+  hookPromise.then(() => { settled = true }, () => { settled = true })
+  let guard = 0
+  while (!settled) {
+    guard += 1
+    if (guard > 10000) throw new Error("hook never settled under the mocked clock")
+    t.mock.timers.tick(5)
+    await new Promise((r) => setImmediate(r))
+  }
+}
+
+test("all keys cooling: the request holds until cooldown expiry and never goes out unauthenticated", async (t) => {
   writePool("zai-max-coolhold", [{ label: "h1", apiKey: "cool-key-alpha-01" }])
-  process.env.ZAI_ROTATE_COOLDOWN_MS = "60"
-  process.env.ZAI_QUOTA_POLL_MS = "5"
-  try {
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60", ZAI_QUOTA_POLL_MS: "5" }, async () => {
+    // The whole flow runs on the mocked clock (writePool stayed on the real
+    // clock: mtimes do not care): the cooldown set at the 429 and the
+    // in-hook hold both advance only via tick, deterministically.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-coolhold", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cool-sess")
     await hooks.get("http.request").cb(event)
     assert.equal(event.request.headers.get("authorization"), "Bearer cool-key-alpha-01")
@@ -594,36 +621,35 @@ test("all keys cooling: the request holds until cooldown expiry and never goes o
 
     // The re-issue arrives while the only key is still cooling (60ms
     // cooldown): the hook must hold (latency) and then go out authenticated.
+    // Elapsed measures MOCKED time: the hold covers the full cooldown
+    // window, exactly.
     const reissue = reqEvent("zai-max-coolhold", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cool-sess")
-    const t0 = Date.now()
-    await hooks.get("http.request").cb(reissue)
-    const elapsed = Date.now() - t0
-    assert.ok(elapsed >= 25, `all-cooling request must hold past the 5ms stash (cooldown 60ms), saw ${elapsed}ms`)
-    assert.ok(elapsed < 5000, "hold must not run away")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    await held
+    const elapsed = Date.now() - 1000000
+    assert.ok(elapsed >= 60, `all-cooling request must hold the full 60ms cooldown, saw ${elapsed}ms of mocked time`)
     assert.equal(reissue.request.headers.get("authorization"), "Bearer cool-key-alpha-01")
     const holdStart = readLog().filter((l) => l.event === "hold_start" && l.providerID === "zai-max-coolhold" && l.reason === "all-keys-cooling")
     assert.ok(holdStart.length >= 1, "the in-request hold must be logged")
     const resumed = readLog().filter((l) => l.event === "hold_resume" && l.providerID === "zai-max-coolhold" && l.reason === "cooldown-expired")
     assert.ok(resumed.length >= 1, "the hold resume must be logged")
-  } finally {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "40"
-    process.env.ZAI_QUOTA_POLL_MS = "10"
-  }
+  })
 })
 
-test("all keys cooling past the budget: the request fails fast naming the state and next usable time", async () => {
+test("all keys cooling past the budget: the request fails fast naming the state and next usable time", async (t) => {
   writePool("zai-max-coolcap", [{ label: "x1", apiKey: "coolcap-key-alph" }])
-  process.env.ZAI_ROTATE_COOLDOWN_MS = "60000"
-  process.env.ZAI_QUOTA_WAIT_MAX_MS = "25"
-  try {
+  await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-coolcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cap2-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
 
     const reissue = reqEvent("zai-max-coolcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "cap2-sess")
-    const t0 = Date.now()
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
     await assert.rejects(
-      hooks.get("http.request").cb(reissue),
+      held,
       (err) => {
         assert.match(err.message, /zai-multi-account:/)
         assert.match(err.message, /all keys cooling down/)
@@ -632,25 +658,27 @@ test("all keys cooling past the budget: the request fails fast naming the state 
         return true
       },
     )
-    assert.ok(Date.now() - t0 < 2000, "budget exhaustion must bind near the 25ms cap")
+    const elapsed = Date.now() - 1000000
+    assert.ok(elapsed >= 25, `budget exhaustion must bind at the 25ms cap, saw ${elapsed}ms of mocked time`)
     assert.equal(reissue.request.headers.get("authorization"), null)
-  } finally {
-    process.env.ZAI_ROTATE_COOLDOWN_MS = "40"
-    process.env.ZAI_QUOTA_WAIT_MAX_MS = "100000"
-  }
+  })
 })
 
 // --- guarded hooks + observability ---
 
-test("budget exhaustion reports each knob's own value in the error and in the hold_exhausted log line", async () => {
+test("budget exhaustion reports each knob's own value in the error and in the hold_exhausted log line", async (t) => {
   writePool("zai-max-knobvals", [{ label: "x1", apiKey: "knobvals-key-alph" }])
   // Four distinct values, so a knob read in the wrong place cannot pass.
   await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "60000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "7", ZAI_QUOTA_POLL_MS: "11" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
 
-    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")))
+    const reissue = reqEvent("zai-max-knobvals", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "knobvals-sess")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    const thrown = await rejectionOf(held)
     assertAttributedOnce(thrown.message, "thrown hold-exhausted error")
     assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 7\); refusing/)
     const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-knobvals").pop()
@@ -677,15 +705,20 @@ test("the hold-attempt bound is ZAI_MAX_RETRY_ATTEMPTS: a bound below one attemp
   })
 })
 
-test("the hold-attempt boundary is exclusive: a bound of 1 allows exactly one hold, then refuses on the second attempt", async () => {
+test("the hold-attempt boundary is exclusive: a bound of 1 allows exactly one hold, then refuses on the second attempt", async (t) => {
   writePool("zai-max-attemptone", [{ label: "o1", apiKey: "attempt-key-beta-2" }])
   // Cooldown far outlasts the test and the wait cap is small, so the first attempt holds the 25ms cap and the
   // second attempt is refused. A >= bound would refuse at once with "held 0ms ... across 1 hold attempts".
+  // The clock is mocked: the hold's 25ms sleep advances only via tick.
   await withEnv({ ZAI_ROTATE_COOLDOWN_MS: "600000", ZAI_QUOTA_WAIT_MAX_MS: "25", ZAI_MAX_RETRY_ATTEMPTS: "1" }, async () => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
     const event = reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")
     await hooks.get("http.request").cb(event)
     await hooks.get("http.response").cb(resEvent(event, 429))
-    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")))
+    const reissue = reqEvent("zai-max-attemptone", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "attemptone-sess")
+    const held = hooks.get("http.request").cb(reissue)
+    await settleHookUnderMockedClock(t, held)
+    const thrown = await rejectionOf(held)
     assert.match(thrown.message, /held 25ms of the 25ms cap across 2 hold attempts \(max 1\); refusing/)
     const logged = readLog().filter((l) => l.event === "hold_exhausted" && l.providerID === "zai-max-attemptone").pop()
     assert.equal(logged.holdAttempts, 2)
@@ -896,5 +929,312 @@ test("runtime retune to an invalid knob inside the guarded retry hook is logged,
     assert.ok(failure, "the guarded hook failure must be logged")
     assert.match(failure.error, /ZAI_QUOTA_WAIT_MAX_MS/)
     assertAttributedOnce(failure.error, "logged guarded-hook ConfigError")
+  })
+})
+
+// --- provider concurrency limits (the zai-limits.json contract) ---
+// Each test writes its own limits document in the shared work dir and
+// passes it via ZAI_LIMITS_FILE (withEnv restores it). Every test releases
+// its limiter slots (fires the real http.response events) before ending so
+// the shared limiter state stays clean for later tests.
+
+// Writes a limits document with a deterministic mtime bump.
+function writeLimitsDoc(name, doc, mtimeMs = Date.now() + 60000) {
+  const path = join(work, name)
+  writeFileSync(path, JSON.stringify(doc))
+  utimesSync(path, new Date(mtimeMs), new Date(mtimeMs))
+  return path
+}
+
+// Lets a held hook promise reach its wait point without sleeping: bounded
+// setImmediate turns only, no timers.
+async function settleTurns(turns = 5) {
+  for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r))
+}
+
+// Starts the http.request hook without awaiting it; returns { promise, settledFn }.
+function startRequest(event) {
+  let settled = false
+  const promise = hooks.get("http.request").cb(event)
+  promise.then(() => { settled = true }, () => { settled = true })
+  return { promise, isSettled: () => settled }
+}
+
+test("limits: a second concurrent request for a capped provider holds until the first response releases it", async () => {
+  writePool("zai-max-limcap", [{ label: "l1", type: "plan", apiKey: "limcap-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limcap.json", { version: 1, providers: { "zai-max-limcap": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limcap")
+    await hooks.get("http.request").cb(first)
+    assert.equal(first.request.headers.get("authorization"), "Bearer limcap-key-alpha-1")
+
+    const second = reqEvent("zai-max-limcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limcap-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "the held hook must not settle before the response event")
+    assert.equal(second.request.headers.get("authorization"), "Bearer limcap-key-alpha-1", "auth happens before the hold")
+    const holdLog = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-limcap")
+    assert.equal(holdLog.length, 1, "the hold must be logged")
+    assert.equal(holdLog[0].cap, 1)
+    assert.equal(holdLog[0].queueLength, 1)
+
+    await hooks.get("http.response").cb(resEvent(first, 200))
+    await held.promise
+    assert.equal(held.isSettled(), true, "the first response releases the slot")
+    assert.equal(second.request.headers.get("authorization"), "Bearer limcap-key-alpha-1")
+    const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limcap")
+    assert.ok(resumes.length >= 1, "the resume must be logged")
+
+    // State hygiene: release the second request's slot with its real response.
+    await hooks.get("http.response").cb(resEvent(second, 200))
+  })
+})
+
+test("limits: the release fires on any response status - a 429 response unblocks the held request", async () => {
+  writePool("zai-max-limstatus", [{ label: "s1", type: "plan", apiKey: "limstat-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limstatus.json", { version: 1, providers: { "zai-max-limstatus": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limstatus")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limstatus", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstatus-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false)
+
+    await hooks.get("http.response").cb(resEvent(first, 429))
+    await held.promise
+    assert.equal(held.isSettled(), true, "any response status releases the limiter slot")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+  })
+})
+
+test("limits: an uncorrelated stranger response releases nothing - the held request stays held", async () => {
+  writePool("zai-max-limstranger", [{ label: "w1", type: "plan", apiKey: "limstr-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limstranger.json", { version: 1, providers: { "zai-max-limstranger": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limstranger")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limstranger", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstranger-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false)
+
+    // A response whose request was never seen by http.request must release
+    // nothing (no ghost releases).
+    const stranger = reqEvent("zai-max-limstranger", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstranger-stranger")
+    await hooks.get("http.response").cb(resEvent(stranger, 200))
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "a stranger response must not release someone else's slot")
+
+    await hooks.get("http.response").cb(resEvent(first, 200))
+    await held.promise
+    assert.equal(held.isSettled(), true, "only the real response releases")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+  })
+})
+
+test("limits: a held request past ZAI_QUOTA_WAIT_MAX_MS rejects with the attributed limiter error", async (t) => {
+  writePool("zai-max-limbudget2", [{ label: "b1", type: "plan", apiKey: "limbud-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limbudget2.json", { version: 1, providers: { "zai-max-limbudget2": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath, ZAI_QUOTA_WAIT_MAX_MS: "5" }, async () => {
+    // The limiter deadline is an unref'd timer by contract (it must never
+    // hold the process open), so the test drives it on the mocked clock
+    // instead of relying on it to keep the event loop alive.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
+    const first = reqEvent("zai-max-limbudget2")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limbudget2", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limbudget2-s2")
+    const rejected = hooks.get("http.request").cb(second)
+    await settleTurns()
+    const holdLog = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-limbudget2")
+    assert.equal(holdLog.length, 1, "the second request must be held, not rejected at once")
+    assert.equal(holdLog[0].budgetMs, 5)
+    t.mock.timers.tick(5) // the budget expires on the mocked clock
+    const thrown = await rejectionOf(rejected)
+    assertAttributedOnce(thrown.message, "thrown limiter-exhausted error")
+    assert.match(thrown.message, /is at its concurrency cap/)
+    assert.match(thrown.message, /refusing to bypass the provider cap/)
+    const exhausted = readLog().filter((l) => l.event === "limiter_exhausted" && l.providerID === "zai-max-limbudget2").pop()
+    assert.ok(exhausted, "limiter_exhausted must be logged")
+    assert.equal(exhausted.cap, 1)
+    assert.equal(exhausted.budgetMs, 5)
+    assert.ok(exhausted.waited >= 5, "the waiter must have waited out the budget")
+    const errLog = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-limbudget2" && l.scope === "limits").pop()
+    assert.ok(errLog, "the thrown limiter error must be logged with scope limits")
+    assert.equal(errLog.error, thrown.message)
+
+    // State hygiene: the first request still holds its slot - release it.
+    await hooks.get("http.response").cb(resEvent(first, 200))
+  })
+})
+
+test("limits: a missing limits document leaves requests uncapped - concurrent requests proceed", async () => {
+  writePool("zai-max-limmissing", [{ label: "m1", type: "plan", apiKey: "limmiss-key-alpha-1" }])
+  const absent = join(work, "limits-limmissing-absent.json") // never written
+  await withEnv({ ZAI_LIMITS_FILE: absent }, async () => {
+    const one = reqEvent("zai-max-limmissing")
+    const two = reqEvent("zai-max-limmissing", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limmissing-s2")
+    await hooks.get("http.request").cb(one)
+    await hooks.get("http.request").cb(two)
+    assert.equal(one.request.headers.get("authorization"), "Bearer limmiss-key-alpha-1")
+    assert.equal(two.request.headers.get("authorization"), "Bearer limmiss-key-alpha-1")
+    const missing = readLog().filter((l) => l.event === "limits_missing" && l.path === absent)
+    assert.ok(missing.length >= 1, "the missing state must be loud")
+
+    await hooks.get("http.response").cb(resEvent(one, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(two, 200))
+  })
+})
+
+test("limits: a present-but-invalid document fails the request fast with a ConfigError naming the path", async () => {
+  writePool("zai-max-liminvalid", [{ label: "i1", type: "plan", apiKey: "liminv-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-liminvalid.json", { version: 2, providers: {} })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const event = reqEvent("zai-max-liminvalid")
+    const thrown = await rejectionOf(hooks.get("http.request").cb(event))
+    assert.ok(thrown instanceof ConfigError, `must be a ConfigError, got: ${thrown?.constructor?.name}`)
+    assert.ok(thrown.message.includes(limitsPath), thrown.message)
+    assert.ok(thrown.message.includes("the zai limits document must carry version 1"), thrown.message)
+    const errLog = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-liminvalid" && l.scope === "limits").pop()
+    assert.ok(errLog, "the refusal must be logged with scope limits")
+    assert.equal(errLog.error, thrown.message)
+  })
+})
+
+test("limits: a valid document without an entry for the provider leaves it uncapped", async () => {
+  writePool("zai-max-limunlisted", [{ label: "u1", type: "plan", apiKey: "limunl-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limunlisted.json", { version: 1, providers: { "zai-max-limotherprovider": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const one = reqEvent("zai-max-limunlisted")
+    const two = reqEvent("zai-max-limunlisted", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limunlisted-s2")
+    await hooks.get("http.request").cb(one)
+    await hooks.get("http.request").cb(two)
+    assert.equal(one.request.headers.get("authorization"), "Bearer limunl-key-alpha-1")
+    assert.equal(two.request.headers.get("authorization"), "Bearer limunl-key-alpha-1")
+
+    await hooks.get("http.response").cb(resEvent(one, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(two, 200))
+  })
+})
+
+test("limits: a replayed response event releases nothing - the cap is not softened", async () => {
+  writePool("zai-max-limreplay", [{ label: "r1", type: "plan", apiKey: "limrep-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limreplay.json", { version: 1, providers: { "zai-max-limreplay": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limreplay")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limreplay", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limreplay-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "precondition: the second request is held at the cap")
+
+    const firstResponse = resEvent(first, 200)
+    await hooks.get("http.response").cb(firstResponse) // the real response: handover admits the second
+    await held.promise
+    assert.equal(held.isSettled(), true, "the real response admits the held request")
+
+    // A REPLAY of the same response event for the same request object must
+    // release nothing.
+    const resumesBefore = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limreplay").length
+    await hooks.get("http.response").cb(firstResponse)
+    await settleTurns()
+    const resumesAfter = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limreplay").length
+    assert.equal(resumesAfter, resumesBefore, "a replayed response must release nothing")
+
+    // The cap is not softened: the third request is still HELD.
+    const third = reqEvent("zai-max-limreplay", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limreplay-s3")
+    const held3 = startRequest(third)
+    await settleTurns()
+    assert.equal(held3.isSettled(), false, "the replay must not have softened the cap: the third request stays held")
+
+    // State hygiene: the second request's real response hands the third in,
+    // then the third's response drains the slot.
+    await hooks.get("http.response").cb(resEvent(second, 200))
+    await held3.promise
+    assert.equal(held3.isSettled(), true)
+    await hooks.get("http.response").cb(resEvent(third, 200))
+  })
+})
+
+test("limits: a response under an invalid limits document never throws and resumes nothing; the slot is still freed", async () => {
+  writePool("zai-max-limrelinv", [{ label: "ri1", type: "plan", apiKey: "limrelinv-key-alpha-1" }])
+  const T = Date.now() + 900000
+  const limitsPath = writeLimitsDoc("limits-limrelinv.json", { version: 1, providers: { "zai-max-limrelinv": { max_concurrent_requests: 1 } } }, T)
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limrelinv")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limrelinv", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrelinv-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "precondition: the second request is held at the cap")
+
+    writeLimitsDoc("limits-limrelinv.json", { version: 2, providers: {} }, T + 1000) // the invalid document
+    const resumesBefore = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limrelinv").length
+    await hooks.get("http.response").cb(resEvent(first, 200)) // must not throw
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "no admission on an unknown cap: the held request stays held")
+    const resumesAfter = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limrelinv").length
+    assert.equal(resumesAfter, resumesBefore, "no limiter_resume under an unreadable cap")
+    const unreadable = readLog().filter((l) => l.event === "limiter_release_cap_unreadable" && l.providerID === "zai-max-limrelinv")
+    assert.equal(unreadable.length, 1, "the unreadable cap is logged on the release")
+
+    // The document is restored: the next acquire admits the held request
+    // (the slot was freed), and the third queues behind nobody but the cap.
+    writeLimitsDoc("limits-limrelinv.json", { version: 1, providers: { "zai-max-limrelinv": { max_concurrent_requests: 1 } } }, T + 2000)
+    const third = reqEvent("zai-max-limrelinv", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrelinv-s3")
+    const held3 = startRequest(third)
+    await settleTurns()
+    assert.equal(held.isSettled(), true, "the held request is admitted first once the document is valid again")
+    assert.equal(held3.isSettled(), false, "the third request queues behind the admitted one at cap 1")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+    await held3.promise
+    await hooks.get("http.response").cb(resEvent(third, 200))
+  })
+})
+
+test("limits: a request admitted while the document was missing releases nothing - a restored cap still binds", async () => {
+  writePool("zai-max-limrestore", [{ label: "rs1", type: "plan", apiKey: "limrestore-key-alpha-1" }])
+  const T = Date.now() + 960000
+  const doc = { version: 1, providers: { "zai-max-limrestore": { max_concurrent_requests: 2 } } }
+  const limitsPath = writeLimitsDoc("limits-limrestore.json", doc, T)
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const a = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-a")
+    const b = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-b")
+    await hooks.get("http.request").cb(a)
+    await hooks.get("http.request").cb(b) // cap 2: A and B in flight
+
+    rmSync(limitsPath) // the document goes missing: uncapped
+    const c = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-c")
+    await hooks.get("http.request").cb(c) // admitted uncapped: takes no slot
+    writeLimitsDoc("limits-limrestore.json", doc, T + 1000) // restored
+    await hooks.get("http.response").cb(resEvent(c, 200)) // C never took a slot: releases nothing
+
+    const d = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-d")
+    const held = startRequest(d)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "A and B are still in flight at cap 2: D must stay held")
+
+    await hooks.get("http.response").cb(resEvent(a, 200)) // hands the slot to D
+    await held.promise
+    assert.equal(held.isSettled(), true)
+    await hooks.get("http.response").cb(resEvent(b, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(d, 200))
+  })
+})
+
+test("limits: a second setup() against an invalid document fails typed (the load refuses to start)", async () => {
+  const { ctx: ctx2 } = makeCtx()
+  const doc = join(work, "limits-setup-invalid.json")
+  writeFileSync(doc, JSON.stringify({ version: 2, providers: {} }))
+  utimesSync(doc, new Date(), new Date(Date.now() + 60000))
+  await withEnv({ ZAI_LIMITS_FILE: doc }, async () => {
+    const thrown = await rejectionOf(mod.default.setup(ctx2))
+    assert.ok(thrown instanceof ConfigError, `must be a ConfigError, got: ${thrown?.constructor?.name}`)
+    assert.ok(thrown.message.includes(doc), thrown.message)
+    assert.ok(thrown.message.includes("the zai limits document must carry version 1"), thrown.message)
+    assertAttributedOnce(thrown.message, "the setup refusal")
   })
 })

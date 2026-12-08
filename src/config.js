@@ -64,6 +64,18 @@ export function poolPath(providerID) {
   return join(accountsDir(), `zai-accounts-${providerID}.json`)
 }
 
+// ZAI_LIMITS_FILE: the estate-rendered zai-limits.json document (provider
+// concurrency caps; see src/limits.js). Override exists for tests and for
+// operators who keep the document outside the opencode data dir. An unset
+// or empty value falls back to the same base dir as the pool files. The
+// house lazy-knob rule applies: the path is derived fresh at every use, so
+// a retune applies without a restart.
+export function limitsPath() {
+  const override = process.env.ZAI_LIMITS_FILE
+  if (override) return override
+  return join(accountsDir(), "zai-limits.json")
+}
+
 // Remediation command named by the fail-fast error (the key lives in SSM;
 // the pool file is derived from it - see README's re-derive recipe).
 export function ssmCommand(providerID) {

@@ -51,6 +51,10 @@ needed). Each provider draws from the GLM Coding Max subscription endpoint
 - **Model profile enforcement** - the wire body is rewritten so the bundled
   model profile registry (temperature, thinking, reasoning effort per model)
   gets the final word over synthesized reasoning fields.
+- **Provider concurrency limits** - the estate-rendered
+  `zai-limits.json` document caps each `zai-max-*` provider's in-flight
+  requests; past the cap requests hold in a bounded FIFO queue and the cap
+  is never bypassed (see the contract section below).
 - **Guarded hooks** - every hook callback is wrapped: non-essential failures
   (logging, body rewrite, classification bookkeeping) are logged and the
   request proceeds; auth-path failures (key resolution, header injection)
@@ -167,6 +171,75 @@ only; `UNKNOWN` when the error carried none), `detail` (the fs message for
 with the matching text above. Permissions looser than 0600 are logged loudly
 on every load (`pool_perms_warning`).
 
+## Provider concurrency limits (the zai-limits.json contract)
+
+The plugin enforces per-provider in-flight concurrency caps from a limits
+document rendered by the configuration estate. The split of responsibility:
+**the estate renders and delivers** the document (the producer half, AzDO
+#3061); **this plugin reads and enforces** it at runtime (the consumer half,
+AzDO #3062). The plugin never writes it.
+
+### The grammar
+
+The document is JSON with a closed top level - exactly `version` and
+`providers`. Every provider id must start with `zai-max-` and match
+`^[a-z0-9][a-z0-9_-]*$`, and every entry is a JSON object carrying exactly
+one knob, `max_concurrent_requests`, an integer from 1 to 256:
+
+```json
+{ "version": 1, "providers": { "zai-max-1": { "max_concurrent_requests": 16 } } }
+```
+
+The file lives beside the pool files (`~/.local/share/opencode/zai-limits.json`
+by default); `ZAI_LIMITS_FILE` moves it. The path is derived lazily on every
+use, and every load stats the file with an mtime re-check, so an edit applies
+to new requests without a restart. Every refusal is fixed text: the
+document's content is never echoed in an error or a log line (offending
+entries are named by their 0-based position in key order only), and every
+refusal names the path and ends with the remediation - restore the document
+rendered by the estate's limits render.
+
+### Severity ladder
+
+| Document state | Behavior |
+| --- | --- |
+| missing | the limiter is inactive: every provider uncapped, requests proceed; a loud one-time `limits_missing` log on the transition into missing, a silent fast path while it stays missing |
+| present but invalid (grammar) or unreadable | fail fast with a `zai-multi-account:` ConfigError at plugin load (setup fails) and again per request (the request errors and never issues; logged as `request_error` with `scope: "limits"`). A failed read or parse is never cached against the mtime, so the next request re-attempts |
+| valid | caps are enforced per provider |
+| valid, no entry for a provider | that provider is uncapped (the estate renders exactly the declared instances) |
+
+### Hold-and-resume at the cap
+
+A capped provider admits up to `max_concurrent_requests` requests in flight.
+Past the cap, requests wait in a FIFO queue: each waiter carries a deadline
+of `ZAI_QUOTA_WAIT_MAX_MS`, accounted as a fresh budget per limiter episode,
+separately from quota holds. When the budget expires, the waiter is removed
+from the queue and rejected with a plugin-attributed error - the cap is
+never bypassed. The correlated `http.response` releases the slot on any
+response status; a queued waiter receives the slot directly (FIFO handover).
+A response whose request was never seen releases nothing, and neither does
+the response of a request admitted while the provider was uncapped (no
+entry, or the document missing): that acquire took no slot. The slot is
+consumed on release, so a replayed response event for the same request
+releases nothing. The queue is strictly FIFO: a new request never takes a
+free slot ahead of a waiter. Caps are re-read on every acquire and release:
+a lowered cap never cancels in-flight requests - releases drain toward the
+lowered cap (a release over the lowered cap frees its slot instead of
+handing it to a queued waiter); a request is admitted directly only while
+in-flight is below the cap (it queues at the cap), and a release hands
+over only while in-flight is at or below the cap. A raised cap applies to
+new acquires immediately and releases queued waiters on the next release or
+acquire. A release that cannot read the cap (the document went invalid)
+never throws: it frees the slot, admits nobody, and logs
+`limiter_release_cap_unreadable`.
+
+The release rides the host's `http.request` -> `http.response` pair
+(verified on 2.3.2: request identity is preserved across the pair). A slot
+whose response event never arrives - a host-level failure outside the pair
+contract - holds until the process ends; the state is observable as
+`limiter_hold` entries with no matching `limiter_resume`. A slot-reaping
+deadline is a named follow-up, not part of this contract.
+
 ## Logging
 
 Structured JSONL (the `ZAI_MULTI_ACCOUNT_LOG` file, or stderr when unset),
@@ -175,17 +248,26 @@ one line per state transition, provider-tagged:
 `plugin_loaded` (providerID, poolSize, path), `pool_reloaded`,
 `key_rotated`, `key_disabled`, `key_cooldown`, `hold_start`, `hold_resume`,
 `hold_exhausted`, `request_error`, plus `correlation_miss`,
-`pool_perms_warning`, `hook_non_essential_failure`, and `body` lines.
+`pool_perms_warning`, `hook_non_essential_failure`, and `body` lines, and
+the limits events `limits_loaded`, `limits_missing`, `limiter_hold`,
+`limiter_resume`, `limiter_exhausted`, and `limiter_release_cap_unreadable`.
 Pool-file trouble is never silent. Fields per event (all carry the provider
 where one applies; none carries key material):
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
 | `request_error` with `scope: "pool_load"` | `providerID`, `cause`, `code`, `detail`, `path` | the pool file could not be used (see Key pool file) |
+| `request_error` with `scope: "limits"` | `providerID`, `sessionID`, `error` | the request was refused by the limiter (budget exhausted) or the limits document is present but invalid/unreadable; the logged text is the thrown text |
 | `pool_entries_dropped` | `providerID`, `path`, `droppedCount`, `droppedIndices`, `reason` | entries without usable key material were dropped (`reason` is `missing-or-empty-string-apiKey`; `droppedIndices` are zero-based file positions); logged on every load that drops any |
 | `pool_watch_failed` | `providerID`, `dir`, `code`, `error`, `remediation` | fs.watch could not start for a reason other than the pool directory not existing yet; logged once per provider and code. The mtime re-check on read still applies, but live reload is off |
 | `pool_watcher_close_failed` | `providerID`, `error` | a watcher failed to close at unload; the remaining watchers are still closed |
 | `pool_discovery_failed` | `dir`, `code`, `error`, `note` | the pool directory could not be listed at startup for a reason other than it not existing; pools still load lazily on first request |
+| `limits_loaded` | `path`, `providers` | the zai-limits.json document was read and validated; `providers` is the number of entries (see Provider concurrency limits) |
+| `limits_missing` | `path` | the zai-limits.json document is absent: the limiter is inactive (uncapped); logged once per transition into missing |
+| `limiter_hold` | `providerID`, `cap`, `inFlight`, `queueLength`, `budgetMs` | the request is queued at the provider's concurrency cap, bounded by the budget |
+| `limiter_resume` | `providerID`, `waited` | a released slot was handed to the queued waiter |
+| `limiter_exhausted` | `providerID`, `cap`, `waited`, `budgetMs` | the waiter's budget expired; the request is rejected, the cap is never bypassed |
+| `limiter_release_cap_unreadable` | `providerID`, `cause` | a response's release could not read the cap (`cause` is `config_error` for an invalid/unreadable limits document, `unexpected` otherwise); the slot was freed and no waiter was admitted. Never carries document content |
 
 Key material appears ONLY masked to its first 4 and last 4 characters
 (`supe...9999`); shorter material is fully masked. Never a full key.
@@ -198,8 +280,8 @@ unscoped session hooks; callbacks filter on the `zai-max-` provider prefix:
 
 | Hook | Behavior |
 | --- | --- |
-| `http.request` | resolves the active pool key (holding while keys merely cool down, bounded), injects the `Authorization` header, rewrites the JSON body through the profile registry |
-| `http.response` | classifies `401`/`403` (disable key) and `429` (cooldown + Retry-After hold stash, `/coding/` endpoints only) |
+| `http.request` | resolves the active pool key (holding while keys merely cool down, bounded), injects the `Authorization` header, enforces the provider's concurrency cap (bounded hold past the cap), rewrites the JSON body through the profile registry |
+| `http.response` | releases the limiter slot first (any status, nothing for uncorrelated responses), then classifies `401`/`403` (disable key) and `429` (cooldown + Retry-After hold stash, `/coding/` endpoints only) |
 | `retry` | rotates on auth errors and forces an immediate retry; holds and resumes on quota errors within the attempt and hold budgets; past bounds decides `{ retry: false }` |
 
 Consumption is the standard opencode `plugins` config entry. For local
@@ -240,6 +322,7 @@ file and hold independently.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ZAI_ACCOUNTS_DIR` | `~/.local/share/opencode` | base directory holding the per-provider pool files (`zai-accounts-<providerID>.json`) |
+| `ZAI_LIMITS_FILE` | unset | the zai-limits.json limits document (provider concurrency caps); default `<ZAI_ACCOUNTS_DIR>/zai-limits.json` |
 | `ZAI_QUOTA_WAIT_MAX_MS` | `21600000` (6h) | total hold cap per request across all hold episodes |
 | `ZAI_MAX_RETRY_ATTEMPTS` | `24` | total attempt bound per request before the error surfaces |
 | `ZAI_QUOTA_POLL_MS` | `300000` (5min) | retry interval for a quota hold when the server sent no `Retry-After` |
