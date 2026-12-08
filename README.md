@@ -221,6 +221,13 @@ A response whose request was never seen releases nothing. Caps are re-read
 on every request: a lowered cap never cancels in-flight requests (they drain
 naturally), and a raised cap applies to new acquires immediately.
 
+The release rides the host's `http.request` -> `http.response` pair
+(verified on 2.3.2: request identity is preserved across the pair). A slot
+whose response event never arrives - a host-level failure outside the pair
+contract - holds until the process ends; the state is observable as
+`limiter_hold` entries with no matching `limiter_resume`. A slot-reaping
+deadline is a named follow-up, not part of this contract.
+
 ## Logging
 
 Structured JSONL (the `ZAI_MULTI_ACCOUNT_LOG` file, or stderr when unset),

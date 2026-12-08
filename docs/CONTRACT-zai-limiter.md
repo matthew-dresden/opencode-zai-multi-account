@@ -127,6 +127,16 @@ document is read, validated, and enforced at runtime.
   seen releases nothing (no ghost releases). The retry hook is untouched.
 - Dispose adds nothing new.
 
+## Known limitation (disclosed)
+
+A slot is released by the host's `http.request` -> `http.response` pair
+(verified on 2.3.2). If the response event never arrives for a request
+holding a slot, that slot holds until the process ends - observable as a
+`limiter_hold` with no matching `limiter_resume`. A slot-reaping deadline
+is a named follow-up outside this contract; the estate's caps make the
+blast radius one provider's queue, never a wrong-key or unauthenticated
+request.
+
 ## Logging vocabulary
 
 Structured JSONL, provider-tagged, house style:
