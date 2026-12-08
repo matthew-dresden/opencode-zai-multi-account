@@ -178,39 +178,70 @@ export function capFor(providerID) {
 // Per-provider in-flight concurrency enforcement over the loaded caps.
 //
 // acquire(providerID) re-reads the caps on EVERY call (one cheap stat),
-// so a limits-file edit applies to new acquires without a restart; an
-// unlisted provider or a missing document is uncapped and returns
-// immediately. Under the cap a slot is taken; at the cap the waiter joins
-// a FIFO queue carrying its own ZAI_QUOTA_WAIT_MAX_MS deadline - the
-// budget is accounted SEPARATELY from quota holds (a fresh budget per
+// so a limits-file edit applies to new acquires without a restart. It
+// resolves to a boolean: true when the acquire TOOK a slot (a counted
+// admission, or a handover/drain admission of a queued waiter) and false
+// when the provider is uncapped (an unlisted provider or a missing
+// document) - an uncapped acquire counts nothing, so its response must
+// release nothing. The queue is FIFO and strict: a new acquire first drains
+// the queue under the fresh cap (a raised cap admits queued waiters, in
+// order), and never takes a free slot ahead of a waiter. At the cap the
+// waiter joins the queue carrying its own ZAI_QUOTA_WAIT_MAX_MS deadline -
+// the budget is accounted SEPARATELY from quota holds (a fresh budget per
 // limiter episode). On expiry the waiter is removed from the queue and
 // rejected with a plugin-attributed error: the cap is never bypassed.
 //
 // release(providerID) re-reads the CURRENT cap and converges: while
-// inFlight exceeds the cap (a lowered cap with a non-empty queue), a
-// release is a pure decrement - admitting the FIFO head would be
-// count-preserving and never drain to the lowered cap; once inFlight is
-// within the cap (or the provider is uncapped), the slot goes directly to
-// the FIFO head (a HANDOVER: inFlight unchanged, its deadline cleared),
-// otherwise one slot is freed. A release with no slot to give is a no-op
-// that never corrupts the counts (no ghost releases). A lowered cap never
-// cancels in-flight requests: they drain naturally, and only new acquires
-// and releases compare against the lowered cap. release never throws: an
-// unreadable cap (present-but-invalid document) drains conservatively - no
-// admission on an unknown cap.
+// inFlight exceeds the cap (a lowered cap) a release is a pure decrement
+// and admits nobody - admitting the FIFO head would be count-preserving
+// and never drain toward the lowered cap. Otherwise the slot goes
+// directly to the FIFO head (a HANDOVER: inFlight unchanged, its deadline
+// cleared) or, with an empty queue, is freed; then the queue drains in
+// FIFO order while the provider is uncapped or inFlight is below the cap
+// (a raised cap releases every waiter it has room for). A release with no
+// slot to give is a no-op that never corrupts the counts (no ghost
+// releases). A lowered cap never cancels in-flight requests: they drain
+// toward the lowered cap, and only new acquires and releases compare
+// against it. release never throws: it re-reads the cap inside a guarded
+// read, and an unreadable cap (present-but-invalid document, or any
+// unexpected failure) is logged as limiter_release_cap_unreadable and
+// drains conservatively - the slot is freed, no waiter is admitted on an
+// unknown cap, and the next acquire or release under a readable cap
+// drains the queue.
 export class ProviderLimiter {
   constructor() {
     this.inFlight = new Map() // providerID -> slots in use
     this.queues = new Map() // providerID -> FIFO [{ resolve, reject, since, timer }]
   }
 
+  // Admits queued waiters in FIFO order while the provider is uncapped or
+  // inFlight is below the cap; each admission takes (counts) a slot.
+  #drain(providerID, cap) {
+    const queue = this.queues.get(providerID)
+    while (queue && queue.length > 0) {
+      const current = this.inFlight.get(providerID) || 0
+      if (cap !== undefined && current >= cap) return
+      this.inFlight.set(providerID, current + 1)
+      this.#resume(providerID, queue.shift())
+    }
+  }
+
+  #resume(providerID, waiter) {
+    clearTimeout(waiter.timer)
+    logLine({ event: "limiter_resume", providerID, waited: Date.now() - waiter.since })
+    waiter.resolve(true)
+  }
+
   async acquire(providerID) {
     const cap = capFor(providerID)
-    if (cap === undefined) return // uncapped: unlisted provider, or missing document
+    this.#drain(providerID, cap)
+    if (cap === undefined) return false // uncapped: unlisted provider, or missing document
     const current = this.inFlight.get(providerID) || 0
+    // After the drain a non-empty queue implies inFlight >= cap, so a free
+    // slot is never taken ahead of a waiter.
     if (current < cap) {
       this.inFlight.set(providerID, current + 1)
-      return
+      return true
     }
     const budgetMs = quotaWaitMaxMs()
     const since = Date.now()
@@ -244,10 +275,18 @@ export class ProviderLimiter {
     let cap
     try {
       cap = capFor(providerID) // a fresh stat: the same cost class as acquire
-    } catch {
-      // A present-but-invalid document refuses all new traffic at acquire;
-      // release may never throw (the pinned hook contract), so an
-      // unreadable cap drains conservatively - no admission on an unknown cap.
+    } catch (err) {
+      // release must never throw (the pinned hook contract), so every
+      // failure of the cap re-read - the expected ConfigError of a
+      // present-but-invalid document, or anything unexpected - is logged
+      // with fixed fields only (never document content) and drains
+      // conservatively: the slot is freed, nobody is admitted on an
+      // unknown cap.
+      logLine({
+        event: "limiter_release_cap_unreadable",
+        providerID,
+        cause: err instanceof ConfigError ? "config_error" : "unexpected",
+      })
       const current = this.inFlight.get(providerID) || 0
       if (current > 0) this.inFlight.set(providerID, current - 1)
       return
@@ -257,18 +296,20 @@ export class ProviderLimiter {
       // Lowered-cap convergence: the release drains one slot instead of
       // admitting - a count-preserving handover would keep inFlight above
       // the lowered cap forever.
-      if (current > 0) this.inFlight.set(providerID, current - 1)
+      this.inFlight.set(providerID, current - 1)
       return
     }
-    const queue = this.queues.get(providerID)
-    if (queue && queue.length > 0) {
-      // Direct handover to the FIFO head: inFlight unchanged, deadline cleared.
-      const waiter = queue.shift()
-      clearTimeout(waiter.timer)
-      logLine({ event: "limiter_resume", providerID, waited: Date.now() - waiter.since })
-      waiter.resolve()
-      return
+    if (current > 0) {
+      const queue = this.queues.get(providerID)
+      if (queue && queue.length > 0) {
+        // Direct handover to the FIFO head: inFlight unchanged, deadline cleared.
+        this.#resume(providerID, queue.shift())
+      } else {
+        this.inFlight.set(providerID, current - 1)
+      }
     }
-    if (current > 0) this.inFlight.set(providerID, current - 1)
+    // A raised cap (or a conservative drain) can leave room under the cap
+    // with waiters still queued: admit them in FIFO order.
+    this.#drain(providerID, cap)
   }
 }

@@ -215,16 +215,21 @@ export default {
       // --- document re-read) is loud, logged, and rethrown - the request
       // --- is never issued past the cap.
       const t0 = Date.now()
+      let tookSlot
       try {
-        await limiter.acquire(providerID)
+        tookSlot = await limiter.acquire(providerID)
       } catch (err) {
         logLine({ event: "request_error", providerID, scope: "limits", sessionID: event.sessionID, error: errText(err) })
         throw err
       }
+      // The pending entry carries whether the acquire TOOK a slot: an
+      // uncapped acquire (unlisted provider, missing document) counts
+      // nothing, so its response must release nothing.
+      const entry = () => ({ idx, t0, slot: tookSlot })
       // Mark the limiter slot before the body rewrite: WeakMap.set with an
       // object key cannot throw, and this is what makes the release fire
       // even if the non-essential block below fails.
-      pending.set(event.request, { idx, t0, slot: true })
+      pending.set(event.request, entry())
 
       // --- non-essential: body-rewrite enhancement + correlation
       // --- bookkeeping. A failure here logs and proceeds with the
@@ -238,7 +243,7 @@ export default {
         }
         // Re-set on the possibly-REPLACED request object (the body rewrite
         // may swap it) so correlation and the limiter slot survive the swap.
-        pending.set(event.request, { idx, t0, slot: true })
+        pending.set(event.request, entry())
         logLine({ event: "http.request", providerID, kind: event.kind, sessionID: event.sessionID, keyPrefix: maskKey(key), url: event.request.url })
       } catch (err) {
         logLine({ event: "hook_non_essential_failure", hook: "http.request", providerID, error: errText(err) })
@@ -248,16 +253,17 @@ export default {
     await ctx.session.hook("http.response", (event) => {
       const providerID = event.model?.providerID
       if (!owns(providerID)) return
-      // --- limiter release FIRST: plain map ops plus a log write that
-      // --- swallows internally, so it can never throw, and it MUST run
-      // --- even when the classification body below fails - that is why it
-      // --- sits before the guarded try. A response whose request was never
-      // --- seen (uncorrelated) releases nothing: no ghost releases. The
-      // --- slot is marked consumed on release, so a REPLAYED response
-      // --- event for the same request object releases nothing twice - the
-      // --- cap is never softened. The entry itself is kept: the
-      // --- classification body below still reads idx/t0 for durations and
-      // --- key prefixes.
+      // --- limiter release FIRST: release never throws (it re-reads the
+      // --- cap inside a guarded read; an unreadable cap drains
+      // --- conservatively and logs), and it MUST run even when the
+      // --- classification body below fails - that is why it sits before
+      // --- the guarded try. A response whose request was never seen
+      // --- (uncorrelated), or whose acquire took no slot (uncapped),
+      // --- releases nothing: no ghost releases. The slot flag is consumed
+      // --- on release, so a REPLAYED response event for the same request
+      // --- object releases nothing twice - the cap is never softened. The
+      // --- entry itself is kept: the classification body below still
+      // --- reads idx/t0 for durations and key prefixes.
       const meta0 = pending.get(event.request)
       if (meta0?.slot === true) limiter.release(providerID)
       if (meta0) meta0.slot = false
