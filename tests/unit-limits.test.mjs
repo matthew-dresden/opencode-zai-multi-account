@@ -784,3 +784,79 @@ test("ProviderLimiter: a release with no counted slot never hands over uncounted
     assert.equal(limiter.inFlight.get(id), 0)
   })
 })
+
+// --- the cap becomes undefined while waiters are queued ---
+
+// The two ways a provider's cap turns undefined under a live queue: the
+// document is deleted (missing = uncapped), or it still exists but no
+// longer lists the provider. Each is exercised through both drain triggers.
+const UNDEFINED_CAP_CASES = [
+  {
+    name: "the limits document is deleted",
+    slug: "deleted",
+    uncap: (path) => rmSync(path, { force: true }),
+  },
+  {
+    name: "the document no longer lists the provider",
+    slug: "unlisted",
+    uncap: (path, T, otherID) => writeLimits(path, limitsDoc(otherID, 1), T + 1000),
+  },
+]
+
+const UNDEFINED_CAP_TRIGGERS = [
+  {
+    name: "the next acquire",
+    slug: "acquire",
+    // acquire drains the whole queue (the holder keeps its slot), and the new
+    // acquire is uncapped: false, no slot.
+    fire: async (limiter, id) => {
+      assert.equal(await limiter.acquire(id), false, "the new acquire is uncapped: it takes no slot")
+      return 4 // the original holder plus the three drained waiters
+    },
+  },
+  {
+    name: "the next release",
+    slug: "release",
+    // release hands its slot to the FIFO head, then drains the rest.
+    fire: async (limiter, id) => {
+      limiter.release(id)
+      return 3 // the handed-over slot plus two drained waiters
+    },
+  },
+]
+
+for (const capCase of UNDEFINED_CAP_CASES) {
+  for (const trigger of UNDEFINED_CAP_TRIGGERS) {
+    test(`ProviderLimiter: when ${capCase.name} with waiters queued, ${trigger.name} admits every waiter in FIFO order and counts each slot`, async () => {
+      const path = join(work, `limits-lim-undef-${capCase.slug}-${trigger.slug}.json`)
+      const id = `zai-max-limundef-${capCase.slug}-${trigger.slug}`
+      const T = Date.now() + 1080000
+      writeLimits(path, limitsDoc(id, 1), T)
+      await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+        const limiter = new ProviderLimiter()
+        assert.equal(await limiter.acquire(id), true, "the holder takes the only slot")
+        const order = []
+        const waiters = ["w1", "w2", "w3"].map((label) => track(limiter.acquire(id), order, label))
+        await settleTurns()
+        assert.deepEqual(order, [], "precondition: all three waiters are queued at cap 1")
+        assert.equal(limiter.queues.get(id).length, 3)
+
+        capCase.uncap(path, T, `${id}-other`)
+        assert.equal(capFor(id), undefined, "precondition: the cap is now undefined")
+        const holders = await trigger.fire(limiter, id)
+        await settleTurns()
+
+        assert.deepEqual(order, ["w1", "w2", "w3"], "FIFO: every queued waiter is admitted, in order, under the undefined cap")
+        for (const waiter of waiters) assert.equal(waiter.entry.value, true, `${waiter.entry.label} took a slot`)
+        assert.equal(limiter.inFlight.get(id), holders, "each admitted waiter took a counted slot")
+        assert.equal(limiter.queues.get(id).length, 0, "no waiter is left queued")
+        const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === id)
+        assert.equal(resumes.length, 3, "one limiter_resume per admitted waiter")
+
+        for (let i = 0; i < holders; i++) limiter.release(id)
+        assert.equal(limiter.inFlight.get(id), 0, "releasing every holder returns the counter to zero")
+        assert.equal(limiter.queues.get(id).length, 0)
+      })
+    })
+  }
+}
