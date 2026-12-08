@@ -898,3 +898,180 @@ test("runtime retune to an invalid knob inside the guarded retry hook is logged,
     assertAttributedOnce(failure.error, "logged guarded-hook ConfigError")
   })
 })
+
+// --- provider concurrency limits (the zai-limits.json contract) ---
+// Each test writes its own limits document in the shared work dir and
+// passes it via ZAI_LIMITS_FILE (withEnv restores it). Every test releases
+// its limiter slots (fires the real http.response events) before ending so
+// the shared limiter state stays clean for later tests.
+
+// Writes a limits document with a deterministic mtime bump.
+function writeLimitsDoc(name, doc) {
+  const path = join(work, name)
+  writeFileSync(path, JSON.stringify(doc))
+  utimesSync(path, new Date(), new Date(Date.now() + 60000))
+  return path
+}
+
+// Lets a held hook promise reach its wait point without sleeping: bounded
+// setImmediate turns only, no timers.
+async function settleTurns(turns = 5) {
+  for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r))
+}
+
+// Starts the http.request hook without awaiting it; returns { promise, settledFn }.
+function startRequest(event) {
+  let settled = false
+  const promise = hooks.get("http.request").cb(event)
+  promise.then(() => { settled = true }, () => { settled = true })
+  return { promise, isSettled: () => settled }
+}
+
+test("limits: a second concurrent request for a capped provider holds until the first response releases it", async () => {
+  writePool("zai-max-limcap", [{ label: "l1", type: "plan", apiKey: "limcap-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limcap.json", { version: 1, providers: { "zai-max-limcap": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limcap")
+    await hooks.get("http.request").cb(first)
+    assert.equal(first.request.headers.get("authorization"), "Bearer limcap-key-alpha-1")
+
+    const second = reqEvent("zai-max-limcap", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limcap-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "the held hook must not settle before the response event")
+    assert.equal(second.request.headers.get("authorization"), "Bearer limcap-key-alpha-1", "auth happens before the hold")
+    const holdLog = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-limcap")
+    assert.equal(holdLog.length, 1, "the hold must be logged")
+    assert.equal(holdLog[0].cap, 1)
+    assert.equal(holdLog[0].queueLength, 1)
+
+    await hooks.get("http.response").cb(resEvent(first, 200))
+    await held.promise
+    assert.equal(held.isSettled(), true, "the first response releases the slot")
+    assert.equal(second.request.headers.get("authorization"), "Bearer limcap-key-alpha-1")
+    const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limcap")
+    assert.ok(resumes.length >= 1, "the resume must be logged")
+
+    // State hygiene: release the second request's slot with its real response.
+    await hooks.get("http.response").cb(resEvent(second, 200))
+  })
+})
+
+test("limits: the release fires on any response status - a 429 response unblocks the held request", async () => {
+  writePool("zai-max-limstatus", [{ label: "s1", type: "plan", apiKey: "limstat-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limstatus.json", { version: 1, providers: { "zai-max-limstatus": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limstatus")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limstatus", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstatus-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false)
+
+    await hooks.get("http.response").cb(resEvent(first, 429))
+    await held.promise
+    assert.equal(held.isSettled(), true, "any response status releases the limiter slot")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+  })
+})
+
+test("limits: an uncorrelated stranger response releases nothing - the held request stays held", async () => {
+  writePool("zai-max-limstranger", [{ label: "w1", type: "plan", apiKey: "limstr-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limstranger.json", { version: 1, providers: { "zai-max-limstranger": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limstranger")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limstranger", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstranger-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false)
+
+    // A response whose request was never seen by http.request must release
+    // nothing (no ghost releases).
+    const stranger = reqEvent("zai-max-limstranger", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limstranger-stranger")
+    await hooks.get("http.response").cb(resEvent(stranger, 200))
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "a stranger response must not release someone else's slot")
+
+    await hooks.get("http.response").cb(resEvent(first, 200))
+    await held.promise
+    assert.equal(held.isSettled(), true, "only the real response releases")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+  })
+})
+
+test("limits: a held request past ZAI_QUOTA_WAIT_MAX_MS rejects with the attributed limiter error", async () => {
+  writePool("zai-max-limbudget2", [{ label: "b1", type: "plan", apiKey: "limbud-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limbudget2.json", { version: 1, providers: { "zai-max-limbudget2": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath, ZAI_QUOTA_WAIT_MAX_MS: "5" }, async () => {
+    const first = reqEvent("zai-max-limbudget2")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limbudget2", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limbudget2-s2")
+    const thrown = await rejectionOf(hooks.get("http.request").cb(second))
+    assertAttributedOnce(thrown.message, "thrown limiter-exhausted error")
+    assert.match(thrown.message, /is at its concurrency cap/)
+    assert.match(thrown.message, /refusing to bypass the provider cap/)
+    const exhausted = readLog().filter((l) => l.event === "limiter_exhausted" && l.providerID === "zai-max-limbudget2").pop()
+    assert.ok(exhausted, "limiter_exhausted must be logged")
+    assert.equal(exhausted.cap, 1)
+    assert.equal(exhausted.budgetMs, 5)
+    assert.ok(exhausted.waited >= 5, "the waiter must have waited out the budget")
+    const errLog = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-limbudget2" && l.scope === "limits").pop()
+    assert.ok(errLog, "the thrown limiter error must be logged with scope limits")
+    assert.equal(errLog.error, thrown.message)
+
+    // State hygiene: the first request still holds its slot - release it.
+    await hooks.get("http.response").cb(resEvent(first, 200))
+  })
+})
+
+test("limits: a missing limits document leaves requests uncapped - concurrent requests proceed", async () => {
+  writePool("zai-max-limmissing", [{ label: "m1", type: "plan", apiKey: "limmiss-key-alpha-1" }])
+  const absent = join(work, "limits-limmissing-absent.json") // never written
+  await withEnv({ ZAI_LIMITS_FILE: absent }, async () => {
+    const one = reqEvent("zai-max-limmissing")
+    const two = reqEvent("zai-max-limmissing", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limmissing-s2")
+    await hooks.get("http.request").cb(one)
+    await hooks.get("http.request").cb(two)
+    assert.equal(one.request.headers.get("authorization"), "Bearer limmiss-key-alpha-1")
+    assert.equal(two.request.headers.get("authorization"), "Bearer limmiss-key-alpha-1")
+    const missing = readLog().filter((l) => l.event === "limits_missing" && l.path === absent)
+    assert.ok(missing.length >= 1, "the missing state must be loud")
+
+    await hooks.get("http.response").cb(resEvent(one, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(two, 200))
+  })
+})
+
+test("limits: a present-but-invalid document fails the request fast with a ConfigError naming the path", async () => {
+  writePool("zai-max-liminvalid", [{ label: "i1", type: "plan", apiKey: "liminv-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-liminvalid.json", { version: 2, providers: {} })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const event = reqEvent("zai-max-liminvalid")
+    const thrown = await rejectionOf(hooks.get("http.request").cb(event))
+    assert.ok(thrown instanceof ConfigError, `must be a ConfigError, got: ${thrown?.constructor?.name}`)
+    assert.ok(thrown.message.includes(limitsPath), thrown.message)
+    assert.ok(thrown.message.includes("the zai limits document must carry version 1"), thrown.message)
+    const errLog = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-liminvalid" && l.scope === "limits").pop()
+    assert.ok(errLog, "the refusal must be logged with scope limits")
+    assert.equal(errLog.error, thrown.message)
+  })
+})
+
+test("limits: a valid document without an entry for the provider leaves it uncapped", async () => {
+  writePool("zai-max-limunlisted", [{ label: "u1", type: "plan", apiKey: "limunl-key-alpha-1" }])
+  const limitsPath = writeLimitsDoc("limits-limunlisted.json", { version: 1, providers: { "zai-max-limotherprovider": { max_concurrent_requests: 1 } } })
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const one = reqEvent("zai-max-limunlisted")
+    const two = reqEvent("zai-max-limunlisted", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limunlisted-s2")
+    await hooks.get("http.request").cb(one)
+    await hooks.get("http.request").cb(two)
+    assert.equal(one.request.headers.get("authorization"), "Bearer limunl-key-alpha-1")
+    assert.equal(two.request.headers.get("authorization"), "Bearer limunl-key-alpha-1")
+
+    await hooks.get("http.response").cb(resEvent(one, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(two, 200))
+  })
+})

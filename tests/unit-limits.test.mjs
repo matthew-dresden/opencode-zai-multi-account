@@ -22,7 +22,10 @@ process.env.ZAI_ACCOUNTS_DIR = work
 process.env.ZAI_MULTI_ACCOUNT_LOG = LOG
 
 const { limitsPath, accountsDir, ConfigError } = await import("../src/config.js")
-const { loadLimits, capFor } = await import("../src/limits.js")
+const { quotaWaitMaxMs } = await import("../src/config.js")
+const { loadLimits, capFor, ProviderLimiter } = await import("../src/limits.js")
+const { rejectionOf } = await import("./helpers/rejection.mjs")
+const { assertAttributedOnce } = await import("./helpers/attribution.mjs")
 
 after(() => rmSync(work, { recursive: true, force: true }))
 
@@ -352,5 +355,175 @@ test("retuning ZAI_LIMITS_FILE to another document applies on the next read (a p
   })
   await withEnv({ ZAI_LIMITS_FILE: p2 }, () => {
     assert.equal(capFor("zai-max-retune"), 8, "the path change must force the re-read")
+  })
+})
+
+// --- ProviderLimiter: per-provider in-flight concurrency enforcement ---
+
+// Lets pending acquire promises reach their wait point without sleeping:
+// bounded setImmediate turns only, no timers.
+async function settleTurns(turns = 5) {
+  for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r))
+}
+
+test("ProviderLimiter: an uncapped provider acquires instantly (no document, or no entry)", async () => {
+  const path = join(work, "limits-lim-uncapped.json")
+  writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-limother": { max_concurrent_requests: 2 } } }))
+  const limiter = new ProviderLimiter()
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    await limiter.acquire("zai-max-limnone")
+    await limiter.acquire("zai-max-limnone")
+    limiter.release("zai-max-limnone")
+    limiter.release("zai-max-limnone")
+  })
+  const limiter2 = new ProviderLimiter()
+  await withEnv({ ZAI_LIMITS_FILE: join(work, "limits-lim-absent.json") }, async () => {
+    await limiter2.acquire("zai-max-lim-absent")
+    await limiter2.acquire("zai-max-lim-absent")
+    limiter2.release("zai-max-lim-absent")
+    limiter2.release("zai-max-lim-absent")
+  })
+})
+
+test("ProviderLimiter: at the cap, waiters queue FIFO, release hands over directly, and inFlight is unchanged by a handover", async () => {
+  const path = join(work, "limits-lim-fifo.json")
+  writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-limfifo": { max_concurrent_requests: 1 } } }))
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire("zai-max-limfifo") // the only slot
+    const order = []
+    const b = limiter.acquire("zai-max-limfifo").then(() => order.push("b"), () => order.push("b"))
+    const c = limiter.acquire("zai-max-limfifo").then(() => order.push("c"), () => order.push("c"))
+    await settleTurns()
+    assert.deepEqual(order, [], "both waiters must be held at the cap")
+    const holds = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-limfifo")
+    assert.equal(holds.length, 2, "each hold must be logged")
+    assert.deepEqual(holds.map((l) => l.queueLength), [1, 2], "the queue length is pinned per waiter")
+    assert.equal(holds[0].cap, 1)
+    assert.equal(holds[0].inFlight, 1)
+    assert.equal(holds[0].budgetMs, quotaWaitMaxMs(), "the hold budget is ZAI_QUOTA_WAIT_MAX_MS")
+
+    limiter.release("zai-max-limfifo") // direct handover to b
+    await b
+    await settleTurns()
+    assert.deepEqual(order, ["b"], "FIFO: the first waiter resumes first")
+    const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limfifo")
+    assert.equal(resumes.length, 1)
+    assert.ok(resumes[0].waited >= 0)
+
+    // A handover keeps inFlight unchanged: a NEW acquire must queue, not
+    // slip into a freed slot.
+    let dSettled = false
+    const d = limiter.acquire("zai-max-limfifo").then(() => { dSettled = true }, () => { dSettled = true })
+    await settleTurns()
+    assert.equal(dSettled, false, "handover must not have freed a slot")
+
+    limiter.release("zai-max-limfifo") // handover to c
+    await c
+    assert.deepEqual(order, ["b", "c"])
+    limiter.release("zai-max-limfifo") // handover to d
+    await d
+    assert.equal(dSettled, true)
+    limiter.release("zai-max-limfifo") // drain: inFlight 0
+  })
+})
+
+test("ProviderLimiter: a waiter past its budget is exhausted - rejected with the attributed error and removed from the queue", async (t) => {
+  const path = join(work, "limits-lim-budget.json")
+  writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-limbudget": { max_concurrent_requests: 1 } } }))
+  await withEnv({ ZAI_LIMITS_FILE: path, ZAI_QUOTA_WAIT_MAX_MS: "500" }, async () => {
+    const limiter = new ProviderLimiter()
+    // The mocked clock starts at a fixed epoch; the wait budget is read
+    // lazily inside acquire, so everything below runs on the mock.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000000 })
+    await limiter.acquire("zai-max-limbudget") // the slot
+    const waiter = limiter.acquire("zai-max-limbudget") // queues with a 500ms deadline
+    await settleTurns()
+    const thrown = await waiter.then(() => Promise.reject(new Error("the waiter must have been exhausted")), (err) => err)
+    assert.ok(thrown instanceof Error)
+    assertAttributedOnce(thrown.message, "thrown limiter-exhausted error")
+    assert.match(thrown.message, /is at its concurrency cap/)
+    assert.match(thrown.message, /waited 500ms/)
+    assert.match(thrown.message, /500ms budget/)
+    assert.match(thrown.message, /refusing to bypass the provider cap/)
+    const exhausted = readLog().filter((l) => l.event === "limiter_exhausted" && l.providerID === "zai-max-limbudget").pop()
+    assert.ok(exhausted, "limiter_exhausted must be logged")
+    assert.equal(exhausted.cap, 1)
+    assert.equal(exhausted.waited, 500)
+    assert.equal(exhausted.budgetMs, 500)
+
+    // The exhausted waiter is REMOVED from the queue: releasing the slot
+    // must not hand over to it (no limiter_resume), and a fresh acquire
+    // takes the freed slot immediately.
+    const resumesBefore = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limbudget").length
+    limiter.release("zai-max-limbudget")
+    const resumesAfter = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limbudget").length
+    assert.equal(resumesAfter, resumesBefore, "an exhausted waiter is not handed over")
+    let nextSettled = false
+    const next = limiter.acquire("zai-max-limbudget").then(() => { nextSettled = true }, () => { nextSettled = true })
+    await settleTurns()
+    assert.equal(nextSettled, true, "a fresh acquire takes the freed slot immediately")
+    limiter.release("zai-max-limbudget")
+  })
+})
+
+test("ProviderLimiter: release for a provider with no slot is a no-op that never corrupts the counts", async () => {
+  const path = join(work, "limits-lim-ghost.json")
+  writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-limghost": { max_concurrent_requests: 1 } } }))
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    assert.doesNotThrow(() => limiter.release("zai-max-limghost"))
+    assert.doesNotThrow(() => limiter.release("zai-max-limghost"))
+    limiter.release("zai-max-never-seen")
+    await limiter.acquire("zai-max-limghost") // the counts still work
+    let second = false
+    const p = limiter.acquire("zai-max-limghost").then(() => { second = true }, () => { second = true })
+    await settleTurns()
+    assert.equal(second, false, "the cap still binds after ghost releases")
+    limiter.release("zai-max-limghost")
+    await p
+    limiter.release("zai-max-limghost")
+  })
+})
+
+test("ProviderLimiter: the cap is re-read on every acquire - a raised cap admits, a lowered cap never cancels in-flight", async () => {
+  const path = join(work, "limits-lim-reread.json")
+  const id = "zai-max-limre"
+  const T = Date.now() + 480000
+  writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 1 } } }), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    let queued = false
+    const second = limiter.acquire(id).then(() => { queued = true }, () => { queued = true })
+    await settleTurns()
+    assert.equal(queued, false, "cap 1: the second acquire queues")
+
+    // Raise the cap to 2 by editing the document (mtime moves): NEW acquires
+    // compare against the raised cap and are admitted.
+    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 2 } } }), T + 1000)
+    await limiter.acquire(id)
+    // Drain: the first release hands the queued waiter in, the rest free slots.
+    limiter.release(id)
+    await second
+    assert.equal(queued, true)
+    limiter.release(id)
+    limiter.release(id)
+
+    // Lower the cap back to 1 while two are in flight: neither is cancelled;
+    // they drain naturally and a third acquire queues.
+    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 2 } } }), T + 2000)
+    const limiter2 = new ProviderLimiter()
+    await limiter2.acquire(id)
+    await limiter2.acquire(id)
+    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 1 } } }), T + 3000)
+    let third = false
+    const p3 = limiter2.acquire(id).then(() => { third = true }, () => { third = true })
+    await settleTurns()
+    assert.equal(third, false, "cap lowered to 1: the third acquire queues")
+    limiter2.release(id) // handover
+    await p3
+    assert.equal(third, true, "the in-flight requests were never cancelled")
+    limiter2.release(id)
   })
 })
