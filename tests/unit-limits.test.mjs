@@ -500,11 +500,13 @@ test("ProviderLimiter: the cap is re-read on every acquire - a raised cap admits
     await settleTurns()
     assert.equal(queued, false, "cap 1: the second acquire queues")
 
-    // Raise the cap to 2 by editing the document (mtime moves): NEW acquires
-    // compare against the raised cap and are admitted.
-    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 2 } } }), T + 1000)
+    // Raise the cap to 3 by editing the document (mtime moves): NEW acquires
+    // compare against the raised cap and are admitted - behind the queued
+    // waiter, which the raised cap releases first (FIFO, never barged).
+    writeLimits(path, JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: 3 } } }), T + 1000)
     await limiter.acquire(id)
-    // Drain: the first release hands the queued waiter in, the rest free slots.
+    // Drain: the queued waiter is already admitted by the raised cap; every
+    // release frees one of the three slots.
     limiter.release(id)
     await second
     assert.equal(queued, true)
@@ -583,5 +585,171 @@ test("ProviderLimiter: a lowered cap converges - releases drain before any queue
     await w3
     assert.equal(thirdSettled, true)
     limiter.release(id)
+  })
+})
+
+// --- acquire reports whether it took a slot; FIFO and raised-cap drain; release with an unreadable cap ---
+
+function limitsDoc(id, cap) {
+  return JSON.stringify({ version: 1, providers: { [id]: { max_concurrent_requests: cap } } })
+}
+
+// Tracks when a limiter acquire settles and what it resolved to, so a test
+// asserts order and result without timers.
+function track(promise, order, label) {
+  const entry = { settled: false, value: undefined, label }
+  const done = promise.then(
+    (value) => { entry.settled = true; entry.value = value; order.push(label) },
+    (err) => { entry.settled = true; entry.value = err; order.push(label) },
+  )
+  return { entry, done }
+}
+
+test("ProviderLimiter: acquire resolves true when it took a slot (counted admission and handover) and false when uncapped", async () => {
+  const path = join(work, "limits-lim-took.json")
+  const id = "zai-max-limtook"
+  writeLimits(path, limitsDoc(id, 1), Date.now() + 600000)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    assert.equal(await limiter.acquire(id), true, "a counted admission took a slot")
+    const order = []
+    const waiter = track(limiter.acquire(id), order, "w")
+    await settleTurns()
+    assert.equal(waiter.entry.settled, false, "precondition: the waiter is queued")
+    limiter.release(id) // handover to the waiter
+    await waiter.done
+    assert.equal(waiter.entry.value, true, "a handover to a waiter took a slot")
+    limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
+    // An unlisted provider is uncapped: no slot is taken, and nothing is counted.
+    assert.equal(await limiter.acquire("zai-max-limtook-unlisted"), false, "an unlisted provider is uncapped: no slot")
+  })
+  const limiter2 = new ProviderLimiter()
+  await withEnv({ ZAI_LIMITS_FILE: join(work, "limits-lim-took-absent.json") }, async () => {
+    assert.equal(await limiter2.acquire(id), false, "a missing document is uncapped: no slot")
+  })
+})
+
+test("ProviderLimiter: a raised cap releases every queued waiter in FIFO order on the next release", async () => {
+  const path = join(work, "limits-lim-raise-release.json")
+  const id = "zai-max-limraiserel"
+  const T = Date.now() + 660000
+  writeLimits(path, limitsDoc(id, 1), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    const order = []
+    const w1 = track(limiter.acquire(id), order, "w1")
+    const w2 = track(limiter.acquire(id), order, "w2")
+    await settleTurns()
+    assert.deepEqual(order, [], "precondition: both waiters are queued at cap 1")
+
+    writeLimits(path, limitsDoc(id, 5), T + 1000) // raise the cap while two wait
+    limiter.release(id)
+    await settleTurns()
+    assert.deepEqual(order, ["w1", "w2"], "FIFO: both waiters are admitted, in order, by one release under the raised cap")
+    assert.equal(w1.entry.value, true)
+    assert.equal(w2.entry.value, true)
+    assert.equal(limiter.inFlight.get(id), 2, "the handed-over slot plus the drained admission: two in flight")
+    const resumes = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === id)
+    assert.equal(resumes.length, 2, "one limiter_resume per admitted waiter")
+    limiter.release(id)
+    limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
+  })
+})
+
+test("ProviderLimiter: a raised cap releases queued waiters on the next acquire, which then queues behind none", async () => {
+  const path = join(work, "limits-lim-raise-acquire.json")
+  const id = "zai-max-limraiseacq"
+  const T = Date.now() + 720000
+  writeLimits(path, limitsDoc(id, 1), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    const order = []
+    const w1 = track(limiter.acquire(id), order, "w1")
+    const w2 = track(limiter.acquire(id), order, "w2")
+    await settleTurns()
+    assert.deepEqual(order, [], "precondition: both waiters are queued at cap 1")
+
+    writeLimits(path, limitsDoc(id, 4), T + 1000)
+    const fresh = track(limiter.acquire(id), order, "fresh")
+    await settleTurns()
+    assert.deepEqual(order, ["w1", "w2", "fresh"], "the raised cap admits the queued waiters first, in FIFO order, then the new acquire")
+    assert.equal(fresh.entry.value, true)
+    assert.equal(limiter.inFlight.get(id), 4, "initial holder, two drained waiters, and the new acquire")
+    for (let i = 0; i < 4; i++) limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
+  })
+})
+
+test("ProviderLimiter: a new acquire never barges ahead of a queued waiter after a conservative drain", async () => {
+  const path = join(work, "limits-lim-nobarge.json")
+  const id = "zai-max-limnobarge"
+  const T = Date.now() + 780000
+  writeLimits(path, limitsDoc(id, 1), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    const order = []
+    const waiter = track(limiter.acquire(id), order, "waiter")
+    await settleTurns()
+    assert.deepEqual(order, [], "precondition: the waiter is queued")
+
+    // An invalid document: the release drains conservatively (inFlight 0, queue non-empty).
+    writeLimits(path, JSON.stringify({ version: 2, providers: {} }), T + 1000)
+    limiter.release(id)
+    writeLimits(path, limitsDoc(id, 1), T + 2000) // restored: a free slot, a waiting waiter
+
+    const fresh = track(limiter.acquire(id), order, "fresh")
+    await settleTurns()
+    assert.deepEqual(order, ["waiter"], "the queued waiter takes the free slot; the new acquire queues behind it")
+    assert.equal(fresh.entry.settled, false, "the new acquire must not barge ahead")
+    assert.equal(limiter.inFlight.get(id), 1)
+    limiter.release(id) // handover to the fresh acquire
+    await fresh.done
+    assert.deepEqual(order, ["waiter", "fresh"])
+    limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
+  })
+})
+
+test("ProviderLimiter: release under an unreadable cap never throws, logs limiter_release_cap_unreadable, and drains without admitting", async () => {
+  const path = join(work, "limits-lim-relinvalid.json")
+  const id = "zai-max-limrelinv"
+  const T = Date.now() + 840000
+  writeLimits(path, limitsDoc(id, 1), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    const order = []
+    const waiter = track(limiter.acquire(id), order, "waiter")
+    await settleTurns()
+    assert.deepEqual(order, [], "precondition: the waiter is queued")
+
+    writeLimits(path, JSON.stringify({ version: 2, providers: {} }), T + 1000)
+    const before = readLog().filter((l) => l.event === "limiter_release_cap_unreadable" && l.providerID === id).length
+    assert.doesNotThrow(() => limiter.release(id))
+    await settleTurns()
+    assert.equal(waiter.entry.settled, false, "no admission on an unknown cap")
+    const events = readLog().filter((l) => l.event === "limiter_release_cap_unreadable" && l.providerID === id)
+    assert.equal(events.length - before, 1, "the unreadable cap is logged exactly once per release")
+    const { ts, event, providerID, ...rest } = events[events.length - 1]
+    assert.deepEqual(rest, { cause: "config_error" }, "the event carries only fixed fields: no path, no document content")
+    assert.ok(typeof ts === "string" && event === "limiter_release_cap_unreadable" && providerID === id)
+
+    // The decrement happened: once the document is valid again the next
+    // acquire admits the queued waiter into the freed slot (it stays queued
+    // forever if the slot was never freed), and the new acquire queues behind it.
+    writeLimits(path, limitsDoc(id, 1), T + 2000)
+    const fresh = track(limiter.acquire(id), order, "fresh")
+    await settleTurns()
+    assert.deepEqual(order, ["waiter"], "the freed slot admitted the queued waiter")
+    assert.equal(fresh.entry.settled, false)
+    limiter.release(id) // hygiene: handover to fresh, then drain
+    await fresh.done
+    limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
   })
 })

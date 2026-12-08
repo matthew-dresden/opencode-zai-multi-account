@@ -939,10 +939,10 @@ test("runtime retune to an invalid knob inside the guarded retry hook is logged,
 // the shared limiter state stays clean for later tests.
 
 // Writes a limits document with a deterministic mtime bump.
-function writeLimitsDoc(name, doc) {
+function writeLimitsDoc(name, doc, mtimeMs = Date.now() + 60000) {
   const path = join(work, name)
   writeFileSync(path, JSON.stringify(doc))
-  utimesSync(path, new Date(), new Date(Date.now() + 60000))
+  utimesSync(path, new Date(mtimeMs), new Date(mtimeMs))
   return path
 }
 
@@ -1155,6 +1155,73 @@ test("limits: a replayed response event releases nothing - the cap is not soften
     await held3.promise
     assert.equal(held3.isSettled(), true)
     await hooks.get("http.response").cb(resEvent(third, 200))
+  })
+})
+
+test("limits: a response under an invalid limits document never throws and resumes nothing; the slot is still freed", async () => {
+  writePool("zai-max-limrelinv", [{ label: "ri1", type: "plan", apiKey: "limrelinv-key-alpha-1" }])
+  const T = Date.now() + 900000
+  const limitsPath = writeLimitsDoc("limits-limrelinv.json", { version: 1, providers: { "zai-max-limrelinv": { max_concurrent_requests: 1 } } }, T)
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const first = reqEvent("zai-max-limrelinv")
+    await hooks.get("http.request").cb(first)
+    const second = reqEvent("zai-max-limrelinv", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrelinv-s2")
+    const held = startRequest(second)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "precondition: the second request is held at the cap")
+
+    writeLimitsDoc("limits-limrelinv.json", { version: 2, providers: {} }, T + 1000) // the invalid document
+    const resumesBefore = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limrelinv").length
+    await hooks.get("http.response").cb(resEvent(first, 200)) // must not throw
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "no admission on an unknown cap: the held request stays held")
+    const resumesAfter = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-limrelinv").length
+    assert.equal(resumesAfter, resumesBefore, "no limiter_resume under an unreadable cap")
+    const unreadable = readLog().filter((l) => l.event === "limiter_release_cap_unreadable" && l.providerID === "zai-max-limrelinv")
+    assert.equal(unreadable.length, 1, "the unreadable cap is logged on the release")
+
+    // The document is restored: the next acquire admits the held request
+    // (the slot was freed), and the third queues behind nobody but the cap.
+    writeLimitsDoc("limits-limrelinv.json", { version: 1, providers: { "zai-max-limrelinv": { max_concurrent_requests: 1 } } }, T + 2000)
+    const third = reqEvent("zai-max-limrelinv", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrelinv-s3")
+    const held3 = startRequest(third)
+    await settleTurns()
+    assert.equal(held.isSettled(), true, "the held request is admitted first once the document is valid again")
+    assert.equal(held3.isSettled(), false, "the third request queues behind the admitted one at cap 1")
+
+    await hooks.get("http.response").cb(resEvent(second, 200)) // state hygiene
+    await held3.promise
+    await hooks.get("http.response").cb(resEvent(third, 200))
+  })
+})
+
+test("limits: a request admitted while the document was missing releases nothing - a restored cap still binds", async () => {
+  writePool("zai-max-limrestore", [{ label: "rs1", type: "plan", apiKey: "limrestore-key-alpha-1" }])
+  const T = Date.now() + 960000
+  const doc = { version: 1, providers: { "zai-max-limrestore": { max_concurrent_requests: 2 } } }
+  const limitsPath = writeLimitsDoc("limits-limrestore.json", doc, T)
+  await withEnv({ ZAI_LIMITS_FILE: limitsPath }, async () => {
+    const a = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-a")
+    const b = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-b")
+    await hooks.get("http.request").cb(a)
+    await hooks.get("http.request").cb(b) // cap 2: A and B in flight
+
+    rmSync(limitsPath) // the document goes missing: uncapped
+    const c = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-c")
+    await hooks.get("http.request").cb(c) // admitted uncapped: takes no slot
+    writeLimitsDoc("limits-limrestore.json", doc, T + 1000) // restored
+    await hooks.get("http.response").cb(resEvent(c, 200)) // C never took a slot: releases nothing
+
+    const d = reqEvent("zai-max-limrestore", CODING_URL, { model: "glm-5.3-flash", messages: [] }, "limrestore-d")
+    const held = startRequest(d)
+    await settleTurns()
+    assert.equal(held.isSettled(), false, "A and B are still in flight at cap 2: D must stay held")
+
+    await hooks.get("http.response").cb(resEvent(a, 200)) // hands the slot to D
+    await held.promise
+    assert.equal(held.isSettled(), true)
+    await hooks.get("http.response").cb(resEvent(b, 200)) // state hygiene
+    await hooks.get("http.response").cb(resEvent(d, 200))
   })
 })
 
