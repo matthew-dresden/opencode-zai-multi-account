@@ -1,0 +1,145 @@
+# Contract: the zai limiter (plugin-side enforcement)
+
+**Provenance.** This document was reconstructed on 2026-12-08 against the
+landed estate producer half (`brimcapitalgroup/opencode-config-mac-dev`,
+`config/lib/settings/limits-render.mjs` and `docs/settings.md`, AzDO #3061)
+after the original contract file was lost from a cleaned temp directory;
+ratification by the repository owner is pending - the estate's producer
+grammar is authoritative and unchanged. This file describes the plugin-side
+half only (matthew-dresden/opencode-zai-multi-account, AzDO #3062): how the
+document is read, validated, and enforced at runtime.
+
+## The producer/consumer split
+
+- **Producer (the estate)** renders and delivers the zai plugin's limits
+  document (`zai-limits.json`). It owns the grammar; its parser
+  (`parseZaiLimitsDocument`) is the grammar of record.
+- **Consumer (this plugin)** reads the document and enforces it at runtime.
+  The plugin never writes the document and never edits declared caps.
+
+## The grammar (closed, the estate producer's exactly)
+
+- The document is JSON with a closed top level: exactly
+  `{ "version": 1, "providers": { ... } }` - no other top-level keys.
+- `providers` is a JSON object keyed by provider id; every id must start
+  with `zai-max-` and match `^[a-z0-9][a-z0-9_-]*$`.
+- Every entry is a JSON object carrying exactly one key,
+  `max_concurrent_requests`, whose value is an integer from 1 to 256.
+- Example (the estate's committed example document, byte-exact):
+
+  ```json
+  { "version": 1, "providers": { "zai-max-1": { "max_concurrent_requests": 16 } } }
+  ```
+
+## Path resolution
+
+- `ZAI_LIMITS_FILE` (set and non-empty) names the document; otherwise the
+  path is `<accounts dir>/zai-limits.json` (the same base dir as the pool
+  files; `ZAI_ACCOUNTS_DIR` moves both). The knob is read lazily at every
+  use (the house lazy-knob rule), so a retune applies without a restart.
+- The loader stats the path on every load call; an mtime re-check
+  short-circuits the read when the mtime is unchanged, the path is
+  unchanged, and the load is not forced - so edits apply to new requests
+  without a restart and the per-request re-check costs one stat.
+
+## Refusals (grammar and readability)
+
+- Refusals are `ConfigError`s (`zai-multi-account:`-attributed) with fixed
+  texts. Document content is NEVER echoed - no key, no id, no value, no
+  parser output; offending entries are named by their 0-based position in
+  `Object.keys` order only. Every refusal names the path and ends with the
+  remediation clause: "restore the document rendered by the estate's limits
+  render".
+- The fixed refusal texts:
+  - not valid JSON: "the zai limits document is not valid JSON"
+  - not an object: "the zai limits document is not a JSON object"
+  - version: "the zai limits document must carry version 1"
+  - unknown top-level key: "unknown top-level key (the document carries
+    exactly version and providers)"
+  - providers: "providers is missing or is not a JSON object of provider
+    entries"
+  - bad id: "a provider id must start with zai-max- and match
+    ^[a-z0-9][a-z0-9_-]*$ (providers entry \<N\>)"
+  - entry: "the entry of the provider at position \<N\> is not a JSON
+    object"
+  - unknown entry key: "unknown key in the entry of the provider at
+    position \<N\> (the entry carries exactly max_concurrent_requests)"
+  - cap: "the max_concurrent_requests cap of the provider at position
+    \<N\> must be an integer from 1 to 256"
+- A stat failure other than ENOENT, or any read failure, is
+  present-but-unreadable: fail fast with a ConfigError naming the path and
+  the errno code - never "missing or empty" wording.
+- A parse/grammar failure (and an unreadable read) is never cached against
+  the file mtime: the cached mtime drops to 0, so the next request
+  re-attempts and re-throws.
+
+## Severity ladder
+
+| Document state | Behavior |
+| --- | --- |
+| missing (ENOENT) | the limiter is inactive: every provider uncapped, requests proceed; a loud one-time `limits_missing` log on the transition into missing, a silent fast path while it stays missing |
+| present but fails grammar, or unreadable | ConfigError thrown (a) at setup - the plugin load FAILS (the estate declared caps; the plugin refuses to serve traffic uncapped when declared caps are unreadable) - and (b) at request time whenever the re-check hits it (the auth path throws; index.js logs `request_error` with `scope: "limits"` and rethrows) |
+| valid | caps enforced |
+| valid, no entry for a zai-max-* provider | that provider is uncapped (documented: the estate renders exactly the declared instances) |
+
+## Enforcement semantics (ProviderLimiter)
+
+- One `ProviderLimiter` per plugin setup; per-provider in-flight
+  concurrency semaphores over the loaded caps.
+- `acquire(providerID)` re-reads the cap on every call (a limits-file edit
+  applies to new acquires). Uncapped providers (no entry, or missing
+  document) acquire immediately.
+- Under the cap: a slot is taken. At the cap: the waiter joins a FIFO
+  queue (`limiter_hold` logged with providerID, cap, inFlight,
+  queueLength, budgetMs) and waits on its promise.
+- Each waiter carries a deadline `setTimeout(ZAI_QUOTA_WAIT_MAX_MS)`
+  (unref'd). On expiry the waiter is removed from the queue, `limiter_exhausted`
+  is logged (providerID, cap, waited, budgetMs), and the waiter is rejected
+  with a plugin-attributed error saying the provider is at its concurrency
+  cap, the waited ms, the budget ms, and "refusing to bypass the provider
+  cap". The budget is accounted SEPARATELY from quota holds: a fresh
+  budget per limiter episode.
+- `release(providerID)`: if a waiter is queued, the FIFO head receives a
+  direct HANDOVER (inFlight unchanged, its timer cleared, `limiter_resume`
+  logged with providerID and waited); otherwise one slot is freed. A
+  release with no slot to give is a no-op that never corrupts the counts
+  (no ghost releases).
+- A lowered cap never cancels in-flight requests: they drain naturally;
+  only new acquires compare against the lowered cap. A raised cap applies
+  to new acquires immediately.
+- No periodic timers: the only timers are the unref'd waiter deadlines,
+  cleared on release or flight.
+
+## Hook wiring
+
+- `http.request`: after the authorization header is set and before the
+  non-essential body-rewrite block, `await limiter.acquire(providerID)`;
+  a throw is logged as `request_error` with `scope: "limits"` and
+  rethrown. Immediately after a successful acquire the pending entry is
+  set with `{ idx, t0, slot: true }` - and re-set on the possibly-REPLACED
+  request object after the body rewrite - so correlation and the slot
+  survive the swap.
+- `http.response`: FIRST thing after the owns() check, the pending entry
+  is read and, when it carries `slot: true`, `limiter.release(providerID)`
+  runs - before the guarded classification body, so it happens even when
+  classification throws. Release may never throw (plain map ops plus a
+  log write that swallows internally). A response whose request was never
+  seen releases nothing (no ghost releases). The retry hook is untouched.
+- Dispose adds nothing new.
+
+## Logging vocabulary
+
+Structured JSONL, provider-tagged, house style:
+
+- `limits_loaded` { path, providers }
+- `limits_missing` { path }
+- `limiter_hold` { providerID, cap, inFlight, queueLength, budgetMs }
+- `limiter_resume` { providerID, waited }
+- `limiter_exhausted` { providerID, cap, waited, budgetMs }
+- `request_error` with `scope: "limits"` on the thrown path
+
+## Environment
+
+- `ZAI_LIMITS_FILE` - the document path; default
+  `<ZAI_ACCOUNTS_DIR>/zai-limits.json`. This is the only new env var; the
+  budget knob is the existing `ZAI_QUOTA_WAIT_MAX_MS`.
