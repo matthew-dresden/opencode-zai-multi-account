@@ -761,3 +761,26 @@ test("ProviderLimiter: release under an unreadable cap never throws, logs limite
     assert.equal(limiter.inFlight.get(id), 0)
   })
 })
+
+test("ProviderLimiter: a release with no counted slot never hands over uncounted - the drain admits and counts the waiter", async () => {
+  const path = join(work, "limits-lim-zeroslot.json")
+  const id = "zai-max-limzeroslot"
+  const T = Date.now() + 1020000
+  writeLimits(path, limitsDoc(id, 1), T)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    const limiter = new ProviderLimiter()
+    await limiter.acquire(id)
+    const order = []
+    const waiter = track(limiter.acquire(id), order, "waiter")
+    await settleTurns()
+    writeLimits(path, JSON.stringify({ version: 2, providers: {} }), T + 1000)
+    limiter.release(id) // conservative drain: inFlight 0, the waiter still queued
+    writeLimits(path, limitsDoc(id, 1), T + 2000)
+    limiter.release(id) // no slot to give: must not hand over without counting
+    await settleTurns()
+    assert.equal(waiter.entry.settled, true, "the readable cap admits the waiter")
+    assert.equal(limiter.inFlight.get(id), 1, "the admitted waiter is counted: an uncounted handover would leave 0 in flight")
+    limiter.release(id)
+    assert.equal(limiter.inFlight.get(id), 0)
+  })
+})
