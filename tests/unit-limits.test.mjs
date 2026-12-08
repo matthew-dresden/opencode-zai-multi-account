@@ -57,23 +57,23 @@ const REMEDIATION = "restore the document rendered by the estate's limits render
 
 // --- limitsPath knob ---
 
-test("limitsPath defaults to zai-limits.json in the accounts dir, tracking ZAI_ACCOUNTS_DIR", () => {
+test("limitsPath defaults to zai-limits.json in the accounts dir, tracking ZAI_ACCOUNTS_DIR", async () => {
   const overrideDir = join(work, "accounts-override")
-  withEnv({ ZAI_ACCOUNTS_DIR: overrideDir, ZAI_LIMITS_FILE: null }, () => {
+  await withEnv({ ZAI_ACCOUNTS_DIR: overrideDir, ZAI_LIMITS_FILE: null }, () => {
     assert.equal(limitsPath(), join(overrideDir, "zai-limits.json"))
     assert.equal(accountsDir(), overrideDir)
   })
-  withEnv({ ZAI_LIMITS_FILE: null }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: null }, () => {
     assert.equal(limitsPath(), join(work, "zai-limits.json"))
   })
 })
 
-test("ZAI_LIMITS_FILE overrides the path; an empty value falls back to the default", () => {
+test("ZAI_LIMITS_FILE overrides the path; an empty value falls back to the default", async () => {
   const override = join(work, "custom-limits.json")
-  withEnv({ ZAI_LIMITS_FILE: override }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: override }, () => {
     assert.equal(limitsPath(), override)
   })
-  withEnv({ ZAI_LIMITS_FILE: "" }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: "" }, () => {
     assert.equal(limitsPath(), join(work, "zai-limits.json"))
   })
 })
@@ -111,11 +111,11 @@ const GRAMMAR_REFUSALS = [
   { name: "a boolean cap", text: '{"version":1,"providers":{"zai-max-a":{"max_concurrent_requests":true}}}', fixed: "the max_concurrent_requests cap of the provider at position 0 must be an integer from 1 to 256" },
 ]
 
-test("every grammar rule refuses with its fixed text, the path, and the remediation", () => {
-  GRAMMAR_REFUSALS.forEach(({ name, text, fixed }, i) => {
+test("every grammar rule refuses with its fixed text, the path, and the remediation", async () => {
+  for (const [i, { name, text, fixed }] of GRAMMAR_REFUSALS.entries()) {
     const path = join(work, `limits-refusal-${i}.json`)
     writeLimits(path, text)
-    withEnv({ ZAI_LIMITS_FILE: path }, () => {
+    await withEnv({ ZAI_LIMITS_FILE: path }, () => {
       const err = refusalOf(() => loadLimits({ force: true }))
       assert.ok(err instanceof ConfigError, `${name}: must be a ConfigError, got: ${err?.constructor?.name}`)
       assert.ok(err.message.includes(fixed), `${name}: fixed text missing, got: ${err.message}`)
@@ -123,13 +123,13 @@ test("every grammar rule refuses with its fixed text, the path, and the remediat
       assert.ok(err.message.includes(REMEDIATION), `${name}: must carry the remediation, got: ${err.message}`)
       assert.doesNotMatch(err.message, /missing or empty/, `${name}: must never say 'missing or empty'`)
     })
-  })
+  }
 })
 
-test("offending providers are named by 0-based position in Object.keys order, never by id or content", () => {
+test("offending providers are named by 0-based position in Object.keys order, never by id or content", async () => {
   const idPath = join(work, "limits-position-id.json")
   writeLimits(idPath, JSON.stringify({ version: 1, providers: { "zai-max-ok": { max_concurrent_requests: 4 }, "zai-max-UPPER": { max_concurrent_requests: 4 } } }))
-  withEnv({ ZAI_LIMITS_FILE: idPath }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: idPath }, () => {
     const err = refusalOf(() => loadLimits({ force: true }))
     assert.ok(err.message.includes("(providers entry 1)"), err.message)
     assert.ok(!err.message.includes("zai-max-UPPER"), "the offending id must not be echoed")
@@ -144,14 +144,14 @@ test("offending providers are named by 0-based position in Object.keys order, ne
       "zai-max-third": { max_concurrent_requests: 0 },
     },
   }))
-  withEnv({ ZAI_LIMITS_FILE: capPath }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: capPath }, () => {
     const err = refusalOf(() => loadLimits({ force: true }))
     assert.ok(err.message.includes("the max_concurrent_requests cap of the provider at position 2 must be an integer from 1 to 256"), err.message)
     assert.ok(!err.message.includes("zai-max-third"), "the offending id must not be echoed")
   })
 })
 
-test("refusals never echo document content: marker strings in keys, ids, and values never surface", () => {
+test("refusals never echo document content: marker strings in keys, ids, and values never surface", async () => {
   const marker = (suffix) => `secret-marker-${suffix}`
   const cases = [
     // Unknown top-level key carrying a marker.
@@ -161,10 +161,10 @@ test("refusals never echo document content: marker strings in keys, ids, and val
     // Hostile cap value carrying a marker.
     { doc: { version: 1, providers: { "zai-max-ok": { max_concurrent_requests: marker("value") } } } },
   ]
-  cases.forEach(({ doc }, i) => {
+  for (const [i, { doc }] of cases.entries()) {
     const path = join(work, `limits-marker-${i}.json`)
     writeLimits(path, JSON.stringify(doc))
-    withEnv({ ZAI_LIMITS_FILE: path }, () => {
+    await withEnv({ ZAI_LIMITS_FILE: path }, () => {
       const err = refusalOf(() => loadLimits({ force: true }))
       assert.ok(err instanceof ConfigError)
       const serialized = JSON.stringify({ event: "request_error", scope: "limits", error: err.message })
@@ -173,23 +173,23 @@ test("refusals never echo document content: marker strings in keys, ids, and val
         assert.ok(!serialized.includes(m), `${i}: the serialized log line must not carry the marker ${m}`)
       }
     })
-  })
+  }
 })
 
 // --- valid documents ---
 
-test("the estate's example document loads: the cap lands exactly and unlisted providers are uncapped", () => {
+test("the estate's example document loads: the cap lands exactly and unlisted providers are uncapped", async () => {
   const path = join(work, "limits-example.json")
   // Byte-exact the estate's committed example document.
   writeLimits(path, '{ "version": 1, "providers": { "zai-max-1": { "max_concurrent_requests": 16 } } }')
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     loadLimits({ force: true, announce: true })
     assert.equal(capFor("zai-max-1"), 16)
     assert.equal(capFor("zai-max-2"), undefined, "a zai-max-* provider with no entry is uncapped")
   })
 })
 
-test("a multi-entry document maps every cap exactly, boundary values and the full charset included", () => {
+test("a multi-entry document maps every cap exactly, boundary values and the full charset included", async () => {
   const path = join(work, "limits-multi.json")
   writeLimits(path, JSON.stringify({
     version: 1,
@@ -199,7 +199,7 @@ test("a multi-entry document maps every cap exactly, boundary values and the ful
       "zai-max-c-d_e": { max_concurrent_requests: 7 },
     },
   }))
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     loadLimits({ force: true })
     assert.equal(capFor("zai-max-a"), 1)
     assert.equal(capFor("zai-max-b"), 256)
@@ -213,9 +213,9 @@ test("a multi-entry document maps every cap exactly, boundary values and the ful
 
 // --- loader states: missing ---
 
-test("a missing file leaves the limiter inactive: capFor is undefined and limits_missing is loud exactly once", () => {
+test("a missing file leaves the limiter inactive: capFor is undefined and limits_missing is loud exactly once", async () => {
   const path = join(work, "limits-gone.json")
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     const missingCount = () => readLog().filter((l) => l.event === "limits_missing" && l.path === path).length
     assert.equal(capFor("zai-max-anything"), undefined, "missing: the limiter is inactive")
     assert.equal(missingCount(), 1, "loud on the transition into missing")
@@ -225,12 +225,12 @@ test("a missing file leaves the limiter inactive: capFor is undefined and limits
   })
 })
 
-test("a valid document that goes missing logs limits_missing per transition and recaps when restored", () => {
+test("a valid document that goes missing logs limits_missing per transition and recaps when restored", async () => {
   const path = join(work, "limits-vanish.json")
   const T = Date.now() + 180000
   const doc = JSON.stringify({ version: 1, providers: { "zai-max-vanish": { max_concurrent_requests: 9 } } })
   writeLimits(path, doc, T)
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     const missingCount = () => readLog().filter((l) => l.event === "limits_missing" && l.path === path).length
     assert.equal(capFor("zai-max-vanish"), 9)
     assert.equal(missingCount(), 0, "no missing log while the document is present")
@@ -249,11 +249,11 @@ test("a valid document that goes missing logs limits_missing per transition and 
 
 // --- loader states: unreadable (present but not readable) ---
 
-test("a present-but-unreadable document (path is a directory) fails fast naming the path and the errno code", () => {
+test("a present-but-unreadable document (path is a directory) fails fast naming the path and the errno code", async () => {
   const path = join(work, "limits-isdir.json")
   mkdirSync(path)
   try {
-    withEnv({ ZAI_LIMITS_FILE: path }, () => {
+    await withEnv({ ZAI_LIMITS_FILE: path }, () => {
       const err = refusalOf(() => loadLimits({ force: true }))
       assert.ok(err instanceof ConfigError)
       assert.ok(err.message.includes(path), err.message)
@@ -266,7 +266,7 @@ test("a present-but-unreadable document (path is a directory) fails fast naming 
   }
 })
 
-test("a stat failure other than ENOENT (EACCES parent) fails fast naming path and code, never 'missing or empty'", () => {
+test("a stat failure other than ENOENT (EACCES parent) fails fast naming path and code, never 'missing or empty'", async () => {
   assert.notEqual(process.getuid(), 0, "precondition: root ignores directory permissions, so this test cannot prove anything as root")
   const dir = join(work, "eacces-limits-dir")
   const path = join(dir, "zai-limits.json")
@@ -274,7 +274,7 @@ test("a stat failure other than ENOENT (EACCES parent) fails fast naming path an
   writeLimits(path, JSON.stringify({ version: 1, providers: {} }))
   chmodSync(dir, 0o000)
   try {
-    withEnv({ ZAI_LIMITS_FILE: path }, () => {
+    await withEnv({ ZAI_LIMITS_FILE: path }, () => {
       const err = refusalOf(() => loadLimits({ force: true }))
       assert.ok(err instanceof ConfigError)
       assert.ok(err.message.includes(path), err.message)
@@ -290,11 +290,11 @@ test("a stat failure other than ENOENT (EACCES parent) fails fast naming path an
 
 // --- failed reads are re-attempted: the failed parse is never cached ---
 
-test("a corrupt document is re-attempted on the next load: fixing it applies with the SAME mtime, no force", () => {
+test("a corrupt document is re-attempted on the next load: fixing it applies with the SAME mtime, no force", async () => {
   const path = join(work, "limits-corrupt-fixable.json")
   const T = Date.now() + 240000
   writeLimits(path, "{nope", T)
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     const err = refusalOf(() => loadLimits({ force: true }))
     assert.ok(err instanceof ConfigError)
     assert.ok(err.message.includes("the zai limits document is not valid JSON"), err.message)
@@ -305,11 +305,11 @@ test("a corrupt document is re-attempted on the next load: fixing it applies wit
   })
 })
 
-test("a grammar-invalid document is re-attempted on the next load: the correction applies with the SAME mtime", () => {
+test("a grammar-invalid document is re-attempted on the next load: the correction applies with the SAME mtime", async () => {
   const path = join(work, "limits-version-fixable.json")
   const T = Date.now() + 300000
   writeLimits(path, JSON.stringify({ version: 2, providers: {} }), T)
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     refusalOf(() => loadLimits({ force: true }))
     writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-vfixed": { max_concurrent_requests: 12 } } }), T)
     assert.equal(capFor("zai-max-vfixed"), 12, "the correction applies on the next non-forced read")
@@ -318,11 +318,11 @@ test("a grammar-invalid document is re-attempted on the next load: the correctio
 
 // --- mtime re-read rule ---
 
-test("loadLimits short-circuits on unchanged mtime and re-reads when mtime moves", () => {
+test("loadLimits short-circuits on unchanged mtime and re-reads when mtime moves", async () => {
   const path = join(work, "limits-mtime.json")
   const T = Date.now() + 360000
   writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-a": { max_concurrent_requests: 16 } } }), T)
-  withEnv({ ZAI_LIMITS_FILE: path }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: path }, () => {
     loadLimits({ force: true })
     assert.equal(capFor("zai-max-a"), 16)
     const loadedCount = () => readLog().filter((l) => l.event === "limits_loaded" && l.path === path).length
@@ -341,16 +341,16 @@ test("loadLimits short-circuits on unchanged mtime and re-reads when mtime moves
   })
 })
 
-test("retuning ZAI_LIMITS_FILE to another document applies on the next read (a path change re-reads)", () => {
+test("retuning ZAI_LIMITS_FILE to another document applies on the next read (a path change re-reads)", async () => {
   const p1 = join(work, "limits-retune-a.json")
   const p2 = join(work, "limits-retune-b.json")
   const T = Date.now() + 420000
   writeLimits(p1, JSON.stringify({ version: 1, providers: { "zai-max-retune": { max_concurrent_requests: 16 } } }), T)
   writeLimits(p2, JSON.stringify({ version: 1, providers: { "zai-max-retune": { max_concurrent_requests: 8 } } }), T)
-  withEnv({ ZAI_LIMITS_FILE: p1 }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: p1 }, () => {
     assert.equal(capFor("zai-max-retune"), 16)
   })
-  withEnv({ ZAI_LIMITS_FILE: p2 }, () => {
+  await withEnv({ ZAI_LIMITS_FILE: p2 }, () => {
     assert.equal(capFor("zai-max-retune"), 8, "the path change must force the re-read")
   })
 })
