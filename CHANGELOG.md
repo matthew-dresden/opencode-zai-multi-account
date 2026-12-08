@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.1.0] - 2026-12-08
+
+### Added
+
+- enforce the estate-rendered zai-limits.json provider concurrency caps (AzDO #3062) (#15)
+- promote opencode-zai-multi-account-mac-dev dev main to production main (the 2026-11-28 wave) (#8)
+
+### Fixed
+
+- install pinned gitleaks in Main Validation so the npm pack prepare hook can run (AzDO #3116) (#16)
+- name the real cause of pool read/parse/watch failures (#12)
+- reject invalid numeric env instead of silently using defaults (#13)
+- the host allowlist gates the Authorization injection (fail-closed) (#11)
+
+### Maintenance
+
+- report actionlint on every PR and add CODEOWNERS and a verdict-gate PR template (#14)
+- bump actions/checkout from 4 to 7 (#10)
+- bump actions/setup-node from 4 to 7 (#9)
+
 ## [2.0.0] - 2026-11-22
 
 ### Breaking Changes
