@@ -367,13 +367,28 @@ test("attribution: the thrown and the logged fail-fast error each carry the plug
   assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
 })
 
-test("attribution: a malformed key fails the auth path with the prefix exactly once, thrown and logged", async () => {
+test("attribution: a malformed key is refused at pool load with the prefix exactly once, thrown and logged (superseded: it used to fail at header injection)", async () => {
   writePool("zai-max-badkey", [{ label: "k1", type: "plan", apiKey: "bad\nkey-material-1" }])
   const event = reqEvent("zai-max-badkey")
   const thrown = await rejectionOf(hooks.get("http.request").cb(event))
-  assert.match(thrown.message, /http\.request auth failed for provider "zai-max-badkey"/)
+  assert.match(thrown.message, /provider "zai-max-badkey" has no usable keys: pool file .* has an invalid apiKey: entry 0 \(control-character\) \(never echoed\); fix or re-derive it/)
+  assert.ok(!thrown.message.includes("key-material-1"), "no key text in the error")
+  assertAttributedOnce(thrown.message, "thrown invalid-key refusal")
+  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-badkey" && l.scope === "resolve").pop()
+  assert.ok(logged, "the refusal must be logged")
+  assertAttributedOnce(logged.error, "logged invalid-key refusal")
+  assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
+})
+
+test("attribution: a header-injection failure for a valid pool key carries the prefix exactly once, thrown and logged, without the underlying error text", async () => {
+  writePool("zai-max-badheader", [{ label: "k1", type: "plan", apiKey: "header-key-material-1" }])
+  const event = reqEvent("zai-max-badheader")
+  Object.defineProperty(event.request, "headers", { value: { set() { throw new TypeError("host says no: header-key-material-1") }, get: () => null } })
+  const thrown = await rejectionOf(hooks.get("http.request").cb(event))
+  assert.match(thrown.message, /http\.request auth failed for provider "zai-max-badheader"/)
+  assert.ok(!thrown.message.includes("host says no") && !thrown.message.includes("header-key-material-1"), thrown.message)
   assertAttributedOnce(thrown.message, "thrown auth-failure error")
-  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-badkey" && l.scope === "auth").pop()
+  const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-badheader" && l.scope === "auth").pop()
   assert.ok(logged, "the auth failure must be logged")
   assertAttributedOnce(logged.error, "logged auth-failure error")
   assert.equal(logged.error, thrown.message, "the logged text is the thrown text")
@@ -848,7 +863,7 @@ test("server errors log request_error with provider tag and status", async () =>
   await hooks.get("http.response").cb(resEvent(event, 500))
   const line = readLog().find((l) => l.event === "request_error" && l.providerID === "zai-max-500" && l.status === 500)
   assert.ok(line, "request_error must be logged for 5xx")
-  assert.equal(line.keyPrefix, "err-...-001", "the key prefix mask must be present")
+  assert.equal(line.keyPrefix, "****...-001", "the key prefix mask must be present (tail only)")
 })
 
 test("non-zai-max provider events are untouched: no auth injection, no retry decision", async () => {
@@ -874,7 +889,7 @@ test("a lookalike provider id without the dash after zai-max is not owned", asyn
 
 // --- logging hygiene ---
 
-test("log lines mask keys to first4/last4 and never carry full key material", async () => {
+test("log lines mask keys to a short tail and never carry full key material or any leading characters", async () => {
   const secret = "supersecret-key-material-9999"
   writePool("zai-max-mask", [{ label: "k", apiKey: secret }])
   const event = reqEvent("zai-max-mask")
@@ -883,9 +898,24 @@ test("log lines mask keys to first4/last4 and never carry full key material", as
 
   const raw = readFileSync(LOG, "utf-8")
   assert.ok(!raw.includes(secret), "full key material must never reach the log")
-  assert.ok(raw.includes("supe...9999"), "first4/last4 mask must be present")
+  assert.ok(raw.includes("****...9999"), "the masked tail must be present")
+  assert.ok(!raw.includes("supe"), "no leading characters of the key may reach the log")
   const disabled = readLog().find((l) => l.event === "key_disabled" && l.providerID === "zai-max-mask")
-  assert.equal(disabled.keyPrefix, "supe...9999")
+  assert.equal(disabled.keyPrefix, "****...9999")
+})
+
+// --- ZAI_API_KEY_MAX_CHARS retuned invalid at runtime: the request path fails loudly ---
+
+test("ZAI_API_KEY_MAX_CHARS retuned invalid at runtime: the next request after the pool file changes fails with the ConfigError, logged as scope resolve", async () => {
+  writePool("zai-max-retune-keymax", [{ label: "r1", type: "plan", apiKey: "retune-keymax-alpha-1" }])
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: "not-a-number" }, async () => {
+    writePool("zai-max-retune-keymax", [{ label: "r1", type: "plan", apiKey: "retune-keymax-alpha-2" }]) // the mtime moves: the next read re-inspects
+    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-retune-keymax")))
+    assert.ok(thrown instanceof ConfigError, `expected a ConfigError, got ${thrown?.constructor?.name}`)
+    assert.match(thrown.message, /ZAI_API_KEY_MAX_CHARS/)
+    const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-retune-keymax" && l.scope === "resolve").pop()
+    assert.equal(logged?.error, thrown.message)
+  })
 })
 
 // --- runtime retune to an invalid numeric knob ---

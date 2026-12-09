@@ -4,8 +4,8 @@
 // Packs the package (npm pack), then asserts the tarball matches the
 // package.json "files" allowlist policy and contains no secret material:
 //   ALLOWLIST (exact set): package.json, README.md, LICENSE, NOTICE,
-//   index.js, and the ten src/ modules (config, log, pool, rotation,
-//   holds, limits, zai-quota, request-body, model-profiles,
+//   index.js, and the eleven src/ modules (config, log, redact, pool,
+//   rotation, holds, limits, zai-quota, request-body, model-profiles,
 //   host-allowlist).
 //   npm adds the mandatory metadata files automatically; index.js + the
 //   src/ modules are the only shipped sources. Any member outside the
@@ -30,6 +30,7 @@ const ALLOWLIST = new Set([
   "index.js",
   "src/config.js",
   "src/log.js",
+  "src/redact.js",
   "src/pool.js",
   "src/rotation.js",
   "src/holds.js",

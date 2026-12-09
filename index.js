@@ -9,9 +9,10 @@
 //     event-driven via fs.watch plus an mtime re-check on every read - no
 //     periodic timers
 //   - fail-fast on an unusable pool, naming the real cause: missing/empty,
-//     unreadable, corrupt, invalid shape, no entry with a usable apiKey, all
-//     keys hard-disabled, or hold budget exhausted. A request to any
-//     zai-max-* provider without a usable key raises a plugin-attributed
+//     unreadable, corrupt, invalid shape, a malformed apiKey, no entry with
+//     a usable apiKey, all keys hard-disabled, or hold budget exhausted. A
+//     request to any zai-max-* provider without a usable key raises a
+//     plugin-attributed
 //     error naming the provider, the expected pool path, and the SSM
 //     remediation command (this REPLACES the v1 empty-pool fail-soft
 //     passthrough and the getAuth() fallback - no silent unauthenticated
@@ -34,10 +35,11 @@
 //     decision is { retry: false } with a loud log naming the state and the
 //     next key-usable time
 //   - numeric knob validation: ZAI_QUOTA_WAIT_MAX_MS, ZAI_QUOTA_POLL_MS,
-//     ZAI_MAX_RETRY_ATTEMPTS and ZAI_ROTATE_COOLDOWN_MS are validated at
-//     setup(); an invalid SET value (not a finite number > 0, blank
-//     included) fails the plugin load with a plugin-attributed ConfigError
-//     (an UNSET knob uses its documented default)
+//     ZAI_MAX_RETRY_ATTEMPTS, ZAI_ROTATE_COOLDOWN_MS and
+//     ZAI_API_KEY_MAX_CHARS are validated at setup(); an invalid SET value
+//     (not a finite number > 0, blank included) fails the plugin load with a
+//     plugin-attributed ConfigError (an UNSET knob uses its documented
+//     default)
 //   - model profile enforcement on the wire body (bundled profiles get the
 //     final word on temperature/thinking/reasoning fields)
 //   - provider concurrency limits: the estate-rendered zai-limits.json
@@ -48,8 +50,15 @@
 //     load and per request). At the cap, requests hold in a FIFO queue
 //     bounded by ZAI_QUOTA_WAIT_MAX_MS and are released by the correlated
 //     response (any status); the cap is never bypassed
-//   - structured JSONL logging of EVERY state transition, provider-tagged,
-//     keys masked to first4/last4 - never a full key
+//   - pool-load apiKey shape validation: an apiKey must be visible ASCII, at
+//     least 8 and at most ZAI_API_KEY_MAX_CHARS characters; a pool with any
+//     malformed key is refused whole (typed invalid-key failure naming only
+//     the zero-based entry index and reason class)
+//   - structured JSONL logging of EVERY state transition, provider-tagged.
+//     Registered key material is scrubbed at one choke point (src/redact.js)
+//     from every error and log line; the only key-derived text is the masked
+//     tail (see maskKey in src/log.js: a short tail of a long key, nothing
+//     of a short one)
 //
 // Hook registration is unscoped and filtered internally on the provider-id
 // prefix: scoping would require enumerating provider ids at setup time,
@@ -70,6 +79,10 @@ import { loadLimits, ProviderLimiter } from "./src/limits.js"
 import { withProfileBody } from "./src/request-body.js"
 import { hostOf, isAllowedHost } from "./src/host-allowlist.js"
 
+// The fixed reason class of an auth-header failure (the underlying error text
+// is never reported: it can carry the key).
+const AUTH_FAILURE_REASON = "invalid-header-value"
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function owns(providerID) {
@@ -78,12 +91,12 @@ function owns(providerID) {
 
 // Resolves a usable pool index for an outgoing request. Fails fast (throws
 // plugin-attributed errors) when the pool has no usable key (the error names
-// the real cause: missing/empty, unreadable, corrupt, invalid shape, or no
-// entry with a usable apiKey), every key is hard-disabled, or the
-// all-cooling hold budget is exhausted - the request is never issued without
-// credentials. When keys are merely cooling down,
-// the cooldown window surfaces as latency: the hold waits until the
-// earliest expiry, bounded by the budgets.
+// the real cause: missing/empty, unreadable, corrupt, invalid shape, a
+// malformed apiKey, or no entry with a usable apiKey), every key is
+// hard-disabled, or the all-cooling hold budget is exhausted - the request is
+// never issued without credentials. When keys are merely cooling down, the
+// cooldown window surfaces as latency: the hold waits until the earliest
+// expiry, bounded by the budgets.
 async function resolveUsableIndex(providerID) {
   loadPool(providerID) // mtime re-check on every read
   watchPool(providerID) // no-op once watching; starts if the dir now exists
@@ -199,11 +212,18 @@ export default {
       const pool = getPool(providerID)
       const key = pool.accounts[idx].apiKey
       try {
-        // Malformed key material from the pool file throws here (invalid
-        // header value) - it must surface loudly, not degrade silently.
+        // A key the host refuses as a header value throws here - it must
+        // surface loudly, not degrade silently. The underlying error is
+        // deliberately NOT interpolated: runtimes echo the whole header value
+        // into their message. Only the key's source and a fixed reason class
+        // are reported, never any part of the key.
         event.request.headers.set("authorization", `Bearer ${key}`)
-      } catch (err) {
-        const wrapped = pluginError(`http.request auth failed for provider "${providerID}": ${errText(err)}`)
+      } catch {
+        const wrapped = pluginError(
+          `http.request auth failed for provider "${providerID}": the apiKey of account "${pool.accounts[idx].label}" ` +
+            `(index ${pool.accounts[idx].fileIndex} in ${pathOf(providerID)}) is not a valid Authorization header value ` +
+            `(reason: ${AUTH_FAILURE_REASON}); fix or re-derive the pool file`,
+        )
         logLine({ event: "request_error", providerID, scope: "auth", sessionID: event.sessionID, error: errText(wrapped) })
         throw wrapped
       }
