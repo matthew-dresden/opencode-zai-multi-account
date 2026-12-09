@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.2] - 2026-12-09
+
+### Fixed
+
+- publish the release branch fast-forward and reuse an open release PR (AzDO #3117) (#19)
+
 ## [2.1.1] - 2026-12-09
 
 ### Fixed
