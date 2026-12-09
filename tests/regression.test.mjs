@@ -168,6 +168,7 @@ const NUMERIC_KNOBS = [
   { variable: "ZAI_QUOTA_POLL_MS", getter: "quotaPollMs", dflt: 300000 },
   { variable: "ZAI_MAX_RETRY_ATTEMPTS", getter: "maxRetryAttempts", dflt: 24 },
   { variable: "ZAI_ROTATE_COOLDOWN_MS", getter: "cooldownMs", dflt: 60000 },
+  { variable: "ZAI_API_KEY_MAX_CHARS", getter: "apiKeyMaxChars", dflt: 512 },
 ]
 // Unit-suffixed, comma-separated and trailing-garbage values are invalid: only a bare JavaScript number is accepted.
 const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc", "5ms", "30 s", "1,000", "1_000", "1 000", "5 apples", "1e999"]
@@ -351,16 +352,16 @@ test("validateConfig fails on the first invalid knob in documented order", async
 })
 
 // The validation order is the one src/config.js documents (the validateConfig
-// comment) and README.md states (the four-knob sentence): quota wait max,
-// quota poll, max retry attempts, rotate cooldown. It is implicit in the order
-// of the four calls in validateConfig, so it is asserted here as the
+// comment) and README.md states (the knob sentence): quota wait max,
+// quota poll, max retry attempts, rotate cooldown, api key max chars. It is implicit in the order
+// of the five calls in validateConfig, so it is asserted here as the
 // documented order, over every adjacent pair.
-const DOCUMENTED_VALIDATION_ORDER = ["ZAI_QUOTA_WAIT_MAX_MS", "ZAI_QUOTA_POLL_MS", "ZAI_MAX_RETRY_ATTEMPTS", "ZAI_ROTATE_COOLDOWN_MS"]
+const DOCUMENTED_VALIDATION_ORDER = ["ZAI_QUOTA_WAIT_MAX_MS", "ZAI_QUOTA_POLL_MS", "ZAI_MAX_RETRY_ATTEMPTS", "ZAI_ROTATE_COOLDOWN_MS", "ZAI_API_KEY_MAX_CHARS"]
 const ADJACENT_PAIRS = DOCUMENTED_VALIDATION_ORDER.slice(1).map((second, i) => ({ first: DOCUMENTED_VALIDATION_ORDER[i], second }))
 
-test("the documented validation order covers exactly the four numeric knobs", () => {
+test("the documented validation order covers exactly the five numeric knobs", () => {
   assert.deepEqual([...DOCUMENTED_VALIDATION_ORDER].sort(), NUMERIC_KNOBS.map((k) => k.variable).sort())
-  assert.equal(ADJACENT_PAIRS.length, 3)
+  assert.equal(ADJACENT_PAIRS.length, 4)
 })
 
 for (const { first, second } of ADJACENT_PAIRS) {
@@ -495,15 +496,91 @@ test("failFastMessage names provider, pool path, the SSM command, and the pool s
 
 // --- key masking ---
 
-test("maskKey shows first4/last4 for normal keys and fully masks short or non-string material", () => {
-  assert.equal(maskKey("supersecret-key-material-9999"), "supe...9999")
-  assert.equal(maskKey("abcdefghijkl"), "abcd...ijkl")
-  assert.equal(maskKey("abcd"), "****", "keys shorter than 8 characters must be fully masked")
-  assert.equal(maskKey("1234567"), "****", "a 7-character key is still fully masked (the 4+4 mask would expose all of it)")
-  assert.equal(maskKey("12345678"), "1234...5678")
-  assert.equal(maskKey(undefined), "****")
-  assert.equal(maskKey(null), "****")
-  assert.equal(maskKey(42), "****")
+// maskKey boundaries derive from the exported constants (no hand-copied numbers).
+const { MASK_MIN_LENGTH, MASK_VISIBLE_CHARS } = config
+const MASK_PLACEHOLDER = "****"
+
+// A fabricated key of exactly `chars` Unicode code points: a distinctive
+// leading token (so a leaked leading fragment is detectable) followed by a
+// varied filler and a distinctive tail.
+function keyOfLength(chars) {
+  const head = ["lead", "tok"].join("")
+  const tail = ["t", "a", "i", "l"].join("")
+  const filler = Array.from({ length: Math.max(0, chars - head.length - tail.length) }, (_, i) => String.fromCharCode(97 + (i % 26))).join("")
+  const key = Array.from(`${head}${filler}${tail}`).slice(0, chars).join("")
+  assert.equal(Array.from(key).length, chars, "fixture length precondition")
+  return key
+}
+
+// No leading fragment of the key (any prefix of 1..N characters, N = what the
+// old leading-characters mask exposed or more) may survive in the masked output.
+function assertNoLeadingFragment(key, masked) {
+  const chars = Array.from(key)
+  for (let n = 1; n <= Math.min(chars.length, MASK_VISIBLE_CHARS + 4); n += 1) {
+    const fragment = chars.slice(0, n).join("")
+    if (n === 1) continue // a one-character prefix can coincide with a tail character by chance; longer ones cannot
+    assert.ok(!masked.includes(fragment), `masked output ${JSON.stringify(masked)} leaks the leading fragment ${JSON.stringify(fragment)}`)
+  }
+}
+
+test("the mask constants are declared once in config: a minimum length and a visible-tail width", () => {
+  assert.equal(typeof MASK_MIN_LENGTH, "number")
+  assert.equal(typeof MASK_VISIBLE_CHARS, "number")
+  assert.ok(Number.isInteger(MASK_MIN_LENGTH) && Number.isInteger(MASK_VISIBLE_CHARS))
+  assert.ok(MASK_MIN_LENGTH > MASK_VISIBLE_CHARS * 2, "the revealed tail must be a small part of the smallest masked key")
+})
+
+test("maskKey: a key one character below MASK_MIN_LENGTH reveals nothing", () => {
+  const key = keyOfLength(MASK_MIN_LENGTH - 1)
+  assert.equal(maskKey(key), MASK_PLACEHOLDER)
+})
+
+test("maskKey: a key of exactly MASK_MIN_LENGTH reveals exactly the last MASK_VISIBLE_CHARS characters and no leading character", () => {
+  const key = keyOfLength(MASK_MIN_LENGTH)
+  const masked = maskKey(key)
+  assert.equal(masked, `${MASK_PLACEHOLDER}...${key.slice(-MASK_VISIBLE_CHARS)}`)
+  assert.ok(!masked.startsWith(key[0]), "no leading character")
+  assertNoLeadingFragment(key, masked)
+})
+
+test("maskKey: one above MASK_MIN_LENGTH and a long key reveal only the last MASK_VISIBLE_CHARS characters", () => {
+  for (const chars of [MASK_MIN_LENGTH + 1, MASK_MIN_LENGTH * 4, 10000]) {
+    const key = keyOfLength(chars)
+    const masked = maskKey(key)
+    assert.equal(masked, `${MASK_PLACEHOLDER}...${key.slice(-MASK_VISIBLE_CHARS)}`, `length ${chars}`)
+    assert.ok(masked.length < MASK_PLACEHOLDER.length + 3 + MASK_VISIBLE_CHARS + 1, "the output size does not grow with the key")
+    assertNoLeadingFragment(key, masked)
+  }
+})
+
+test("maskKey: the old full-exposure cases (an 8-character key, and anything shorter than the minimum) reveal nothing", () => {
+  for (const chars of [1, 4, 7, 8, 12, MASK_MIN_LENGTH - 1]) {
+    const key = keyOfLength(chars)
+    assert.equal(maskKey(key), MASK_PLACEHOLDER, `a ${chars}-character key`)
+  }
+})
+
+test("maskKey: the empty string and non-string input yield the placeholder", () => {
+  for (const junk of ["", undefined, null, 42, true, {}, [], ["a".repeat(MASK_MIN_LENGTH)], Symbol("s"), 10n]) {
+    assert.equal(maskKey(junk), MASK_PLACEHOLDER, `maskKey(${typeof junk})`)
+  }
+})
+
+test("maskKey counts and slices by Unicode code points, so a multi-byte key is never split mid-character", () => {
+  // Emoji are 2 UTF-16 units each; CJK are 1 unit but 3 UTF-8 bytes.
+  for (const glyph of ["\u{1F511}", "\u{4E2D}"]) {
+    const below = glyph.repeat(MASK_MIN_LENGTH - 1)
+    const exact = glyph.repeat(MASK_MIN_LENGTH)
+    assert.equal(maskKey(below), MASK_PLACEHOLDER, `${MASK_MIN_LENGTH - 1} code points of ${glyph}`)
+    const masked = maskKey(exact)
+    assert.equal(masked, `${MASK_PLACEHOLDER}...${glyph.repeat(MASK_VISIBLE_CHARS)}`, `${MASK_MIN_LENGTH} code points of ${glyph}`)
+    assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(masked), "no lone surrogate")
+  }
+  // An emoji key whose UTF-16 length is >= the minimum but whose code-point length is below it reveals nothing.
+  const halfLength = Math.ceil(MASK_MIN_LENGTH / 2) + 1
+  const emoji = "\u{1F511}".repeat(halfLength)
+  assert.ok(emoji.length >= MASK_MIN_LENGTH && Array.from(emoji).length < MASK_MIN_LENGTH, "fixture precondition")
+  assert.equal(maskKey(emoji), MASK_PLACEHOLDER)
 })
 
 // --- superseded v1 surfaces stay gone ---

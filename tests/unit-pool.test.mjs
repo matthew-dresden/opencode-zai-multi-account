@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, utimesSync, mkdirSync, chmodSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
+import { withEnv } from "./helpers/env.mjs"
 
 const work = mkdtempSync(join(tmpdir(), "zma-pool-test-"))
 const LOG = join(work, "pool.log")
@@ -66,22 +67,22 @@ test("inspectPool accepts the documented {accounts:[...]} envelope and keeps lab
   const inspected = inspectPool({ accounts: [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }] })
   assert.equal(inspected.shapeValid, true)
   assert.equal(inspected.entryCount, 1)
-  assert.deepEqual(inspected.accounts, [{ label: "plan-a", type: "plan", apiKey: "key-a-0001" }])
+  assert.deepEqual(inspected.accounts, [{ label: "plan-a", type: "plan", apiKey: "key-a-0001", fileIndex: 0 }])
   assert.deepEqual(inspected.droppedIndices, [])
 })
 
 test("inspectPool keeps a custom label and type, and a one-character apiKey is still usable", () => {
   const inspected = inspectPool([{ label: "team-a", type: "max-plan", apiKey: "k" }, { label: "team-b", type: "lite", apiKey: "kk" }])
   assert.deepEqual(inspected.accounts, [
-    { label: "team-a", type: "max-plan", apiKey: "k" },
-    { label: "team-b", type: "lite", apiKey: "kk" },
+    { label: "team-a", type: "max-plan", apiKey: "k", fileIndex: 0 },
+    { label: "team-b", type: "lite", apiKey: "kk", fileIndex: 1 },
   ])
   assert.deepEqual(inspected.droppedIndices, [])
 })
 
-test("inspectPool pins whitespace and empty-string metadata: no trimming, '' label and '' type are kept verbatim", () => {
-  const inspected = inspectPool([{ label: "", type: "", apiKey: "   " }])
-  assert.deepEqual(inspected.accounts, [{ label: "", type: "", apiKey: "   " }])
+test("inspectPool pins empty-string metadata: '' label and '' type are kept verbatim", () => {
+  const inspected = inspectPool([{ label: "", type: "", apiKey: "key-empty-meta-0001" }])
+  assert.deepEqual(inspected.accounts, [{ label: "", type: "", apiKey: "key-empty-meta-0001", fileIndex: 0 }])
   assert.deepEqual(inspected.droppedIndices, [])
 })
 
@@ -112,10 +113,10 @@ test("inspectPool ignores a non-string label or type ([\"x\"], {length:1}, 7, tr
 test("inspectPool defaults label and type independently: a custom label survives a missing type, a custom type survives a missing label", () => {
   const { accounts } = inspectPool([{ label: "x", apiKey: "key-i1-0001" }, { type: "max", apiKey: "key-i2-0001" }, { label: "y", type: "lite", apiKey: "key-i3-0001" }, { apiKey: "key-i4-0001" }])
   assert.deepEqual(accounts, [
-    { label: "x", type: "plan", apiKey: "key-i1-0001" },
-    { label: "key-2", type: "max", apiKey: "key-i2-0001" },
-    { label: "y", type: "lite", apiKey: "key-i3-0001" },
-    { label: "key-4", type: "plan", apiKey: "key-i4-0001" },
+    { label: "x", type: "plan", apiKey: "key-i1-0001", fileIndex: 0 },
+    { label: "key-2", type: "max", apiKey: "key-i2-0001", fileIndex: 1 },
+    { label: "y", type: "lite", apiKey: "key-i3-0001", fileIndex: 2 },
+    { label: "key-4", type: "plan", apiKey: "key-i4-0001", fileIndex: 3 },
   ])
 })
 
@@ -147,8 +148,16 @@ test("inspectPool defaults missing label/type and flags junk shapes invalid with
   }
 })
 
-test("inspectPool keeps apiKey material verbatim (no trimming or normalising)", () => {
-  assert.equal(inspectPool([{ apiKey: " key-pad-0001 " }]).accounts[0].apiKey, " key-pad-0001 ")
+test("inspectPool keeps a well-formed apiKey verbatim, and refuses (never trims) a key with padding whitespace", () => {
+  assert.equal(inspectPool([{ apiKey: "key-pad-0001" }]).accounts[0].apiKey, "key-pad-0001")
+  const padded = inspectPool([{ apiKey: " key-pad-0001 " }])
+  assert.deepEqual(padded.accounts, [], "a padded key is refused whole, not trimmed")
+  assert.deepEqual(padded.invalidKeys, [{ index: 0, reason: "whitespace" }])
+})
+
+test("inspectPool records each kept account's zero-based position in the file (fileIndex), skipping dropped entries", () => {
+  const inspected = inspectPool([{ label: "gone" }, { apiKey: "key-fi-0001" }, { apiKey: "" }, { apiKey: "key-fi-0002" }])
+  assert.deepEqual(inspected.accounts.map((a) => a.fileIndex), [1, 3])
 })
 
 test("inspectPool numbers default labels by position among kept accounts, not by file index", () => {
@@ -253,13 +262,13 @@ for (const [mode, shownMode, warns] of [
 
 // --- mtime re-check on read ---
 
-test("loadPool round-trips non-ASCII label and key material verbatim (UTF-8) and keeps a whitespace-only apiKey as-is", () => {
+test("loadPool round-trips a non-ASCII label and type verbatim (UTF-8) beside an ASCII key", () => {
   const id = "zai-max-pool-unicode"
-  writeRaw(id, JSON.stringify({ accounts: [{ label: "café-ключ", type: "план", apiKey: "kéy-ключ-0001" }, { label: "", type: "", apiKey: "   " }] }))
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "café-ключ", type: "план", apiKey: "key-uni-0001" }, { label: "", type: "", apiKey: "key-uni-0002" }] }))
   const pool = loadPool(id, { force: true })
   assert.deepEqual(pool.accounts, [
-    { label: "café-ключ", type: "план", apiKey: "kéy-ключ-0001" },
-    { label: "", type: "", apiKey: "   " },
+    { label: "café-ключ", type: "план", apiKey: "key-uni-0001", fileIndex: 0 },
+    { label: "", type: "", apiKey: "key-uni-0002", fileIndex: 1 },
   ])
 })
 
@@ -315,8 +324,8 @@ test("loadPool keeps a custom label with no type, and a custom type with no labe
   writeRaw(id, JSON.stringify({ accounts: [{ label: "only-label", apiKey: "key-lt-0001" }, { type: "max", apiKey: "key-lt-0002" }] }))
   const pool = loadPool(id, { force: true })
   assert.deepEqual(pool.accounts, [
-    { label: "only-label", type: "plan", apiKey: "key-lt-0001" },
-    { label: "key-2", type: "max", apiKey: "key-lt-0002" },
+    { label: "only-label", type: "plan", apiKey: "key-lt-0001", fileIndex: 0 },
+    { label: "key-2", type: "max", apiKey: "key-lt-0002", fileIndex: 1 },
   ])
 })
 
@@ -1387,3 +1396,123 @@ for (const [code, loud] of [["ENOENT", false], ["ENOTDIR", true], ["EACCES", tru
   })
 }
 
+
+// --- apiKey shape validation (refuse the whole pool; never echo key text) ---
+
+const { apiKeyMaxChars } = await import("../src/config.js")
+
+// Fabricated, non-secret-shaped fixture key: pieces joined at runtime.
+function shapeKey(n, separator = "") {
+  return [`shp${n}head`, `mid${n}segment`, `tail${n}zyxw`].join(separator)
+}
+
+const SHAPE_CASES = [
+  { reason: "control-character", key: shapeKey(1, "\n"), name: "an interior newline" },
+  { reason: "control-character", key: shapeKey(2, "\0"), name: "a NUL" },
+  { reason: "control-character", key: shapeKey(3, "\r"), name: "a CR" },
+  { reason: "control-character", key: shapeKey(4, "\t"), name: "a TAB" },
+  { reason: "control-character", key: `${shapeKey(5)}\u007f`, name: "DEL (0x7f)" },
+  { reason: "whitespace", key: shapeKey(6, " "), name: "an interior space" },
+  { reason: "whitespace", key: ` ${shapeKey(7)}`, name: "a leading space" },
+  { reason: "non-ascii", key: `${shapeKey(8)}\u00e9`, name: "a non-ASCII letter" },
+  { reason: "non-ascii", key: `${shapeKey(9)}\u{1F511}`, name: "an emoji" },
+  { reason: "too-long", key: shapeKey(10).padEnd(10000, "x"), name: "a 10k-character key" },
+]
+
+test("inspectPool classifies every malformed apiKey shape by reason class and refuses the whole pool", () => {
+  for (const { reason, key, name } of SHAPE_CASES) {
+    const inspected = inspectPool([{ label: "good", apiKey: shapeKey(11) }, { label: "bad", apiKey: key }])
+    assert.equal(inspected.shapeValid, true, name)
+    assert.deepEqual(inspected.invalidKeys, [{ index: 1, reason }], name)
+    assert.deepEqual(inspected.accounts, [], `${name}: no partial pool - the good entry beside it is not served`)
+    assert.equal(inspected.entryCount, 2, name)
+  }
+})
+
+test("inspectPool precedence: too-long, then control-character, then whitespace, then non-ascii", () => {
+  const max = apiKeyMaxChars()
+  const long = "x".repeat(max + 1)
+  assert.equal(inspectPool([{ apiKey: `${long}\n \u00e9` }]).invalidKeys[0].reason, "too-long")
+  assert.equal(inspectPool([{ apiKey: "ab\n cd\u00e9" }]).invalidKeys[0].reason, "control-character")
+  assert.equal(inspectPool([{ apiKey: "ab cd\u00e9" }]).invalidKeys[0].reason, "whitespace")
+  assert.equal(inspectPool([{ apiKey: "abcd\u00e9" }]).invalidKeys[0].reason, "non-ascii")
+})
+
+test("inspectPool accepts every visible ASCII character (0x21-0x7E) and a key of exactly the maximum length", () => {
+  let visible = ""
+  for (let code = 0x21; code <= 0x7e; code += 1) visible += String.fromCharCode(code)
+  const exact = "k".repeat(apiKeyMaxChars())
+  const inspected = inspectPool([{ apiKey: visible }, { apiKey: exact }])
+  assert.deepEqual(inspected.invalidKeys, [])
+  assert.deepEqual(inspected.accounts.map((a) => a.apiKey), [visible, exact])
+})
+
+test("inspectPool: missing or empty apiKey keeps the drop behavior and is not an invalid key", () => {
+  const inspected = inspectPool([{ label: "a" }, { apiKey: "" }, { apiKey: shapeKey(12) }])
+  assert.deepEqual(inspected.invalidKeys, [])
+  assert.deepEqual(inspected.droppedIndices, [0, 1])
+  assert.equal(inspected.accounts.length, 1)
+})
+
+test("inspectPool lists every invalid entry with its index and reason", () => {
+  const inspected = inspectPool([{ apiKey: shapeKey(13, "\n") }, { apiKey: shapeKey(14) }, { apiKey: shapeKey(15, " ") }, { apiKey: `${shapeKey(16)}\u00e9` }])
+  assert.deepEqual(inspected.invalidKeys, [
+    { index: 0, reason: "control-character" },
+    { index: 2, reason: "whitespace" },
+    { index: 3, reason: "non-ascii" },
+  ])
+  assert.deepEqual(inspected.accounts, [])
+})
+
+test("ZAI_API_KEY_MAX_CHARS moves the too-long boundary, read lazily at inspection time", async () => {
+  const key = "m".repeat(20)
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: "19" }, () => assert.deepEqual(inspectPool([{ apiKey: key }]).invalidKeys, [{ index: 0, reason: "too-long" }]))
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: "20" }, () => assert.deepEqual(inspectPool([{ apiKey: key }]).invalidKeys, []))
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: null }, () => assert.equal(apiKeyMaxChars(), 512))
+})
+
+test("loadPool refuses a pool with a malformed key: typed invalid-key failure naming only index and reason, never key text", () => {
+  const id = "zai-max-pool-invalid-key"
+  const bad = shapeKey(17, "\n")
+  writeRaw(id, JSON.stringify({ accounts: [{ label: "good", apiKey: shapeKey(18) }, { label: "bad", apiKey: bad }, { label: "long", apiKey: shapeKey(19).padEnd(600, "y") }] }))
+  const pool = loadPool(id, { force: true })
+  assert.deepEqual(pool.accounts, [], "no partial pool")
+  assert.deepEqual(pool.loadFailure, { kind: "invalid-key", detail: "entry 1 (control-character), entry 2 (too-long)" })
+  assert.equal(
+    poolUnusableDetail(pool),
+    "has an invalid apiKey: entry 1 (control-character), entry 2 (too-long) (never echoed); fix or re-derive it",
+  )
+  const line = poolLoadFailureLog(id)
+  assert.ok(line, "the refusal must be logged")
+  assert.equal(line.cause, "invalid-key")
+  assert.equal(line.path, poolPath(id))
+  assert.equal(line.detail, "entry 1 (control-character), entry 2 (too-long)")
+  const raw = readFileSync(LOG, "utf-8")
+  for (const piece of [...bad.split("\n"), shapeKey(18), shapeKey(19)]) assert.ok(!raw.includes(piece), `the log must not contain ${piece}`)
+})
+
+test("invalid-key detail is bounded: at most 10 entries are listed, then 'and N more'", () => {
+  const id = "zai-max-pool-invalid-many"
+  const accounts = Array.from({ length: 13 }, (_, i) => ({ apiKey: shapeKey(100 + i, " ") }))
+  writeRaw(id, JSON.stringify({ accounts }))
+  const pool = loadPool(id, { force: true })
+  const expected = `${Array.from({ length: 10 }, (_, i) => `entry ${i} (whitespace)`).join(", ")}, and 3 more`
+  assert.equal(pool.loadFailure.detail, expected)
+})
+
+test("invalid-key stays cached until the pool file's mtime moves, then a fixed file loads", () => {
+  const id = "zai-max-pool-invalid-cached"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: shapeKey(20, "\n") }] }))
+  const first = loadPool(id, { force: true })
+  assert.equal(first.loadFailure.kind, "invalid-key")
+  const logged = readLog().filter((l) => l.scope === "pool_load" && l.providerID === id).length
+  loadPool(id)
+  assert.equal(readLog().filter((l) => l.scope === "pool_load" && l.providerID === id).length, logged, "an unchanged mtime does not re-read")
+  assert.equal(getPool(id).loadFailure.kind, "invalid-key")
+  const path = poolPath(id)
+  writeFileSync(path, JSON.stringify({ accounts: [{ apiKey: shapeKey(21) }] }))
+  utimesSync(path, new Date(), new Date(Date.now() + 180000))
+  const fixed = loadPool(id)
+  assert.equal(fixed.loadFailure, null)
+  assert.deepEqual(fixed.accounts.map((a) => a.apiKey), [shapeKey(21)])
+})

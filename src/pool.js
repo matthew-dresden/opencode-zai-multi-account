@@ -13,20 +13,30 @@
 //
 // Every load is classified, never collapsed into "empty": a file that is
 // unreadable (a stat failure other than ENOENT, or any read failure),
-// corrupt (not valid JSON) or of an invalid shape records
-// pool.loadFailure = { kind, detail[, code] } (null on a clean load or a
-// genuinely missing file) so the fail-fast error names the real cause. An
-// unreadable READ is not cached against the file mtime (chmod does not move
-// it), so the next request retries; corrupt and invalid-shape stay cached
-// until the mtime moves. Entries dropped for lacking apiKey material are
-// logged on every load (pool_entries_dropped). Watcher-setup, watcher-close
-// and discovery failures are logged too; only ENOENT (nothing provisioned
-// yet) is quiet. Texts are fixed: a raw JSON.parse message can echo file
-// content, so it is never logged or interpolated.
+// corrupt (not valid JSON), of an invalid shape, or carrying a malformed
+// apiKey records pool.loadFailure = { kind, detail[, code] } (null on a clean
+// load or a genuinely missing file) so the fail-fast error names the real
+// cause. An unreadable READ is not cached against the file mtime (chmod does
+// not move it), so the next request retries; corrupt, invalid-shape and
+// invalid-key stay cached until the mtime moves. Entries dropped for lacking
+// apiKey material are logged on every load (pool_entries_dropped).
+// Watcher-setup, watcher-close and discovery failures are logged too; only
+// ENOENT (nothing provisioned yet) is quiet. Texts are fixed: a raw
+// JSON.parse message can echo file content, so it is never logged or
+// interpolated.
+//
+// Key shape: an apiKey must be visible ASCII (0x21-0x7E) and at most
+// ZAI_API_KEY_MAX_CHARS characters. A pool with ANY entry whose non-empty
+// string apiKey fails that check is refused WHOLE (kind "invalid-key": no
+// partial pool, no fallback to the other entries); the failure detail names
+// only entry indices and reason classes, never any key text. Every string
+// apiKey seen is registered with src/redact.js BEFORE validation, so even a
+// rejected key is scrubbed from every error and log line.
 import { readFileSync, readdirSync, statSync, watch } from "node:fs"
 import { basename, dirname } from "node:path"
-import { accountsDir, poolPath as poolPathFor } from "./config.js"
+import { accountsDir, apiKeyMaxChars, poolPath as poolPathFor } from "./config.js"
 import { errCode, errText, logLine } from "./log.js"
+import { registerSecret } from "./redact.js"
 
 const pools = new Map() // providerID -> pool state
 const watchers = new Map() // providerID -> { watcher, debounce }
@@ -34,6 +44,7 @@ const watchFailuresLogged = new Set() // `${providerID}:${code}` already reporte
 
 const DROP_REASON = "missing-or-empty-string-apiKey"
 const SHAPE_DETAIL = 'expected a JSON array of accounts or an object with an "accounts" array'
+const MAX_INVALID_KEYS_LISTED = 10
 
 // The pool file path is derived lazily on every use so a ZAI_ACCOUNTS_DIR
 // retune applies without a restart.
@@ -65,27 +76,59 @@ export function getPool(providerID) {
   return pool
 }
 
+// Why an apiKey is malformed, or null when its shape is acceptable. Reason
+// classes in precedence order: too-long, control-character (any < 0x20 or
+// 0x7f: NUL, CR, LF, TAB, DEL, ...), whitespace (space), non-ascii (> 0x7e).
+function keyShapeReason(apiKey, maxChars) {
+  if (apiKey.length > maxChars) return "too-long"
+  if (/[\x00-\x1f\x7f]/.test(apiKey)) return "control-character"
+  if (apiKey.includes(" ")) return "whitespace"
+  if (/[^\x21-\x7e]/.test(apiKey)) return "non-ascii"
+  return null
+}
+
 // Shared inspector: accepts the documented {"accounts":[...]} envelope or a
-// bare array; keeps only entries with non-empty string apiKey material and
-// reports the indices (in the file) of the entries it dropped. shapeValid is
-// false when the JSON is neither an array nor an object with an accounts array.
+// bare array; keeps only entries with non-empty string apiKey material (each
+// kept account carries its fileIndex) and reports the indices (in the file)
+// of the entries it dropped. shapeValid is
+// false when the JSON is neither an array nor an object with an accounts
+// array. invalidKeys lists { index, reason } for every entry whose non-empty
+// string apiKey fails the shape check; when it is non-empty the pool is
+// refused whole and accounts is empty.
 export function inspectPool(raw) {
   const entries = Array.isArray(raw) ? raw : raw?.accounts
-  if (!Array.isArray(entries)) return { shapeValid: false, entryCount: 0, accounts: [], droppedIndices: [] }
+  if (!Array.isArray(entries)) return { shapeValid: false, entryCount: 0, accounts: [], droppedIndices: [], invalidKeys: [] }
+  const maxChars = apiKeyMaxChars()
   const accounts = []
   const droppedIndices = []
+  const invalidKeys = []
   entries.forEach((a, index) => {
+    if (typeof a?.apiKey === "string") registerSecret(a.apiKey) // before any validation: a rejected key is scrubbed too
     if (!(a && typeof a.apiKey === "string" && a.apiKey.length > 0)) {
       droppedIndices.push(index)
+      return
+    }
+    const reason = keyShapeReason(a.apiKey, maxChars)
+    if (reason) {
+      invalidKeys.push({ index, reason })
       return
     }
     accounts.push({
       label: typeof a.label === "string" ? a.label : `key-${accounts.length + 1}`,
       type: typeof a.type === "string" ? a.type : "plan",
       apiKey: a.apiKey,
+      fileIndex: index, // zero-based position in the pool file, so errors can point at the entry
     })
   })
-  return { shapeValid: true, entryCount: entries.length, accounts, droppedIndices }
+  return { shapeValid: true, entryCount: entries.length, accounts: invalidKeys.length > 0 ? [] : accounts, droppedIndices, invalidKeys }
+}
+
+// "entry 1 (control-character), entry 3 (too-long)", bounded: past
+// MAX_INVALID_KEYS_LISTED entries the rest are counted ("and N more").
+function invalidKeyDetail(invalidKeys) {
+  const listed = invalidKeys.slice(0, MAX_INVALID_KEYS_LISTED).map(({ index, reason }) => `entry ${index} (${reason})`)
+  const more = invalidKeys.length - listed.length
+  return more > 0 ? [...listed, `and ${more} more`].join(", ") : listed.join(", ")
 }
 
 function unreadableFailure(err) {
@@ -110,6 +153,7 @@ function readPoolFile(path) {
   }
   const inspected = inspectPool(raw)
   if (!inspected.shapeValid) return { failure: { kind: "invalid-shape", detail: SHAPE_DETAIL } }
+  if (inspected.invalidKeys.length > 0) return { failure: { kind: "invalid-key", detail: invalidKeyDetail(inspected.invalidKeys) } }
   return inspected
 }
 
@@ -121,6 +165,7 @@ export function poolUnusableDetail(pool) {
   if (failure?.kind === "unreadable") return `is unreadable (${failure.detail}); check the path and its permissions`
   if (failure?.kind === "corrupt") return `is corrupt (${failure.detail}); fix or re-derive it`
   if (failure?.kind === "invalid-shape") return `has an invalid shape (${failure.detail}); fix or re-derive it`
+  if (failure?.kind === "invalid-key") return `has an invalid apiKey: ${failure.detail} (never echoed); fix or re-derive it`
   if (pool.entryCount > 0) return `has ${pool.entryCount} entries but none has a usable apiKey (a non-empty string); fix or re-derive it`
   return "is missing or empty"
 }
