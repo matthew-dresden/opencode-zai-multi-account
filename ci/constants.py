@@ -18,6 +18,12 @@ TAG_PREFIX = "v"
 INITIAL_VERSION = (0, 0, 0)
 VALID_BUMP_TYPES = frozenset({"major", "minor", "patch"})
 
+# Release branch publishing (ci.publish_release_branch defaults; each is
+# overridable on the command line)
+RELEASE_REMOTE = "origin"
+RELEASE_BASE_REF = "origin/main"
+RELEASE_BRANCH_PREFIX = "release/"
+
 # Version files managed exclusively by the release pipeline
 VERSION_FILE_PATHS = ("package.json",)
 

@@ -136,10 +136,9 @@ jobs:
         shell: bash
         env:
           FULL_TAG: ${{ steps.calc.outputs.full_tag }}
+          PYTHONDONTWRITEBYTECODE: 1
         run: |
-          git add -A
-          git commit -m "chore(release): ${FULL_TAG}"
-          git push origin "release/${FULL_TAG}"
+          python3 -m ci.publish_release_branch --tag "${FULL_TAG}" --message "chore(release): ${FULL_TAG}"
 
       - name: Open release PR
         shell: bash
@@ -147,10 +146,16 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           FULL_TAG: ${{ steps.calc.outputs.full_tag }}
           NEXT_VERSION: ${{ steps.calc.outputs.next_version }}
-        run: >-
-          gh pr create
-          --repo '${{ github.repository }}'
-          --base main
-          --head "release/${FULL_TAG}"
-          --title "chore(release): ${FULL_TAG}"
-          --body "Automated release PR. Bumps package.json to ${NEXT_VERSION} and updates the changelog. Merging creates tag ${FULL_TAG} and the GitHub Release."
+        run: |
+          set -euo pipefail
+          open_prs="$(gh pr list --repo '${{ github.repository }}' --base main --head "release/${FULL_TAG}" --state open --json number --jq 'length')"
+          if [ "${open_prs}" != "0" ]; then
+            echo "Open release PR for release/${FULL_TAG} already exists; the branch update above is its update"
+            exit 0
+          fi
+          gh pr create \
+            --repo '${{ github.repository }}' \
+            --base main \
+            --head "release/${FULL_TAG}" \
+            --title "chore(release): ${FULL_TAG}" \
+            --body "Automated release PR. Bumps package.json to ${NEXT_VERSION} and updates the changelog. Merging creates tag ${FULL_TAG} and the GitHub Release."
