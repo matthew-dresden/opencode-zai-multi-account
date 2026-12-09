@@ -15,7 +15,7 @@
     "registry": "https://npm.pkg.github.com/"
   },
   "scripts": {
-    "test": "node --test tests/zai-quota.test.mjs tests/unit-pool.test.mjs tests/unit-rotation.test.mjs tests/unit-body.test.mjs tests/unit-host.test.mjs tests/plugin.test.mjs tests/regression.test.mjs tests/repo-controls.test.mjs tests/unit-limits.test.mjs tests/unit-redact.test.mjs tests/key-leak.test.mjs",
+    "test": "node --test tests/zai-quota.test.mjs tests/unit-pool.test.mjs tests/unit-rotation.test.mjs tests/unit-body.test.mjs tests/unit-host.test.mjs tests/plugin.test.mjs tests/regression.test.mjs tests/repo-controls.test.mjs tests/unit-limits.test.mjs tests/unit-redact.test.mjs tests/key-leak.test.mjs tests/redact-bounds.test.mjs",
     "lint": "node --check index.js && node --check src/config.js && node --check src/log.js && node --check src/redact.js && node --check src/pool.js && node --check src/rotation.js && node --check src/holds.js && node --check src/limits.js && node --check src/request-body.js && node --check src/model-profiles.js && node --check src/zai-quota.js && node --check src/host-allowlist.js && node --check scripts/check-license.mjs && node --check scripts/check-tarball.mjs",
     "check:tarball": "node scripts/check-tarball.mjs",
     "check:license": "node scripts/check-license.mjs",

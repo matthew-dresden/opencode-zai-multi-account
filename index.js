@@ -10,8 +10,9 @@
 //     periodic timers
 //   - fail-fast on an unusable pool, naming the real cause: missing/empty,
 //     unreadable, corrupt, invalid shape, a malformed apiKey, no entry with
-//     a usable apiKey, all keys hard-disabled, or hold budget exhausted. A request to any
-//     zai-max-* provider without a usable key raises a plugin-attributed
+//     a usable apiKey, all keys hard-disabled, or hold budget exhausted. A
+//     request to any zai-max-* provider without a usable key raises a
+//     plugin-attributed
 //     error naming the provider, the expected pool path, and the SSM
 //     remediation command (this REPLACES the v1 empty-pool fail-soft
 //     passthrough and the getAuth() fallback - no silent unauthenticated
@@ -34,10 +35,11 @@
 //     decision is { retry: false } with a loud log naming the state and the
 //     next key-usable time
 //   - numeric knob validation: ZAI_QUOTA_WAIT_MAX_MS, ZAI_QUOTA_POLL_MS,
-//     ZAI_MAX_RETRY_ATTEMPTS, ZAI_ROTATE_COOLDOWN_MS and ZAI_API_KEY_MAX_CHARS are validated at
-//     setup(); an invalid SET value (not a finite number > 0, blank
-//     included) fails the plugin load with a plugin-attributed ConfigError
-//     (an UNSET knob uses its documented default)
+//     ZAI_MAX_RETRY_ATTEMPTS, ZAI_ROTATE_COOLDOWN_MS and
+//     ZAI_API_KEY_MAX_CHARS are validated at setup(); an invalid SET value
+//     (not a finite number > 0, blank included) fails the plugin load with a
+//     plugin-attributed ConfigError (an UNSET knob uses its documented
+//     default)
 //   - model profile enforcement on the wire body (bundled profiles get the
 //     final word on temperature/thinking/reasoning fields)
 //   - provider concurrency limits: the estate-rendered zai-limits.json
@@ -48,14 +50,15 @@
 //     load and per request). At the cap, requests hold in a FIFO queue
 //     bounded by ZAI_QUOTA_WAIT_MAX_MS and are released by the correlated
 //     response (any status); the cap is never bypassed
-//   - pool-load apiKey shape validation: an apiKey must be visible ASCII and
-//     at most ZAI_API_KEY_MAX_CHARS characters; a pool with any malformed key
-//     is refused whole (typed invalid-key failure naming only entry index and
-//     reason class)
+//   - pool-load apiKey shape validation: an apiKey must be visible ASCII, at
+//     least 8 and at most ZAI_API_KEY_MAX_CHARS characters; a pool with any
+//     malformed key is refused whole (typed invalid-key failure naming only
+//     the zero-based entry index and reason class)
 //   - structured JSONL logging of EVERY state transition, provider-tagged.
-//     Key material is scrubbed at one choke point (src/redact.js) from every
-//     error and log line; the only key-derived text is the masked tail
-//     (see maskKey in src/log.js: a short tail of a long key, nothing of a short one)
+//     Registered key material is scrubbed at one choke point (src/redact.js)
+//     from every error and log line; the only key-derived text is the masked
+//     tail (see maskKey in src/log.js: a short tail of a long key, nothing
+//     of a short one)
 //
 // Hook registration is unscoped and filtered internally on the provider-id
 // prefix: scoping would require enumerating provider ids at setup time,
@@ -88,12 +91,12 @@ function owns(providerID) {
 
 // Resolves a usable pool index for an outgoing request. Fails fast (throws
 // plugin-attributed errors) when the pool has no usable key (the error names
-// the real cause: missing/empty, unreadable, corrupt, invalid shape, a malformed apiKey, or no
-// entry with a usable apiKey), every key is hard-disabled, or the
-// all-cooling hold budget is exhausted - the request is never issued without
-// credentials. When keys are merely cooling down,
-// the cooldown window surfaces as latency: the hold waits until the
-// earliest expiry, bounded by the budgets.
+// the real cause: missing/empty, unreadable, corrupt, invalid shape, a
+// malformed apiKey, or no entry with a usable apiKey), every key is
+// hard-disabled, or the all-cooling hold budget is exhausted - the request is
+// never issued without credentials. When keys are merely cooling down, the
+// cooldown window surfaces as latency: the hold waits until the earliest
+// expiry, bounded by the budgets.
 async function resolveUsableIndex(providerID) {
   loadPool(providerID) // mtime re-check on every read
   watchPool(providerID) // no-op once watching; starts if the dir now exists

@@ -25,18 +25,21 @@
 // JSON.parse message can echo file content, so it is never logged or
 // interpolated.
 //
-// Key shape: an apiKey must be visible ASCII (0x21-0x7E) and at most
+// Key shape: an apiKey must be visible ASCII (0x21-0x7E), at least
+// MIN_SECRET_CHARS (the scrubbing floor in src/redact.js) and at most
 // ZAI_API_KEY_MAX_CHARS characters. A pool with ANY entry whose non-empty
 // string apiKey fails that check is refused WHOLE (kind "invalid-key": no
 // partial pool, no fallback to the other entries); the failure detail names
-// only entry indices and reason classes, never any key text. Every string
-// apiKey seen is registered with src/redact.js BEFORE validation, so even a
-// rejected key is scrubbed from every error and log line.
+// only zero-based entry indices and reason classes, never any key text. Every
+// string apiKey seen is registered with src/redact.js BEFORE validation, so
+// even a rejected key is scrubbed from every error and log line. A watcher
+// reload that throws is logged (request_error, scope pool_reload) instead of
+// escaping the timer.
 import { readFileSync, readdirSync, statSync, watch } from "node:fs"
 import { basename, dirname } from "node:path"
-import { accountsDir, apiKeyMaxChars, poolPath as poolPathFor } from "./config.js"
+import { accountsDir, apiKeyMaxChars, ConfigError, poolPath as poolPathFor } from "./config.js"
 import { errCode, errText, logLine } from "./log.js"
-import { registerSecret } from "./redact.js"
+import { MAX_REGISTRY_CHARS, MAX_REGISTRY_ENTRIES, MIN_SECRET_CHARS, registerSecret } from "./redact.js"
 
 const pools = new Map() // providerID -> pool state
 const watchers = new Map() // providerID -> { watcher, debounce }
@@ -44,7 +47,7 @@ const watchFailuresLogged = new Set() // `${providerID}:${code}` already reporte
 
 const DROP_REASON = "missing-or-empty-string-apiKey"
 const SHAPE_DETAIL = 'expected a JSON array of accounts or an object with an "accounts" array'
-const MAX_INVALID_KEYS_LISTED = 10
+export const MAX_INVALID_KEYS_LISTED = 10
 
 // The pool file path is derived lazily on every use so a ZAI_ACCOUNTS_DIR
 // retune applies without a restart.
@@ -78,13 +81,28 @@ export function getPool(providerID) {
 
 // Why an apiKey is malformed, or null when its shape is acceptable. Reason
 // classes in precedence order: too-long, control-character (any < 0x20 or
-// 0x7f: NUL, CR, LF, TAB, DEL, ...), whitespace (space), non-ascii (> 0x7e).
+// 0x7f: NUL, CR, LF, TAB, DEL, ...), whitespace (space), non-ascii (> 0x7e),
+// too-short (below the scrubbing floor, MIN_SECRET_CHARS in src/redact.js: a
+// key the scrubber would ignore must never be live).
 function keyShapeReason(apiKey, maxChars) {
   if (apiKey.length > maxChars) return "too-long"
   if (/[\x00-\x1f\x7f]/.test(apiKey)) return "control-character"
   if (apiKey.includes(" ")) return "whitespace"
   if (/[^\x21-\x7e]/.test(apiKey)) return "non-ascii"
+  if (apiKey.length < MIN_SECRET_CHARS) return "too-short"
   return null
+}
+
+// The secret registry is bounded (src/redact.js). A pool whose apiKey
+// material cannot be registered is a loud, typed failure - never a pool
+// with a key that cannot be scrubbed. The text names the bound and the entry
+// index, never key text.
+function registryFullError(index) {
+  return new ConfigError(
+    `the secret registry cannot take the apiKey of entry ${index}: it is full ` +
+      `(limit ${MAX_REGISTRY_ENTRIES} entries / ${MAX_REGISTRY_CHARS} characters). ` +
+      "Reduce the pool or remove oversized apiKey values, then restart the host to clear the registry",
+  )
 }
 
 // Shared inspector: accepts the documented {"accounts":[...]} envelope or a
@@ -103,7 +121,9 @@ export function inspectPool(raw) {
   const droppedIndices = []
   const invalidKeys = []
   entries.forEach((a, index) => {
-    if (typeof a?.apiKey === "string") registerSecret(a.apiKey) // before any validation: a rejected key is scrubbed too
+    // Before any validation, so a rejected key is scrubbed too. A key over the
+    // length cap is refused anyway: register it whole, without segments.
+    if (typeof a?.apiKey === "string" && !registerSecret(a.apiKey, { maxSegmentedChars: maxChars })) throw registryFullError(index)
     if (!(a && typeof a.apiKey === "string" && a.apiKey.length > 0)) {
       droppedIndices.push(index)
       return
@@ -281,7 +301,17 @@ export function watchPool(providerID, { watchFn = watch } = {}) {
       const debounce = setTimeout(() => {
         const w = watchers.get(providerID)
         if (w) w.debounce = null
-        loadPool(providerID, { force: true })
+        // A reload can throw (a numeric knob retuned invalid; the secret
+        // registry full). Out of a bare timer that would be an uncaught
+        // exception killing the host, so it is logged loudly instead. Nothing
+        // is swallowed: a failed load never records the file's mtime, so the
+        // next request re-reads a changed file and fails there with the same
+        // error.
+        try {
+          loadPool(providerID, { force: true })
+        } catch (err) {
+          logLine({ event: "request_error", providerID, scope: "pool_reload", error: errText(err) })
+        }
       }, 50)
       watchers.set(providerID, { watcher, debounce })
     })

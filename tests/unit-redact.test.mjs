@@ -38,15 +38,16 @@ test("registerSecret ignores non-strings and the empty string, and never throws"
   assert.equal(scrub("text stays whole"), "text stays whole", "an empty registration must not scrub every character gap")
 })
 
-test("a registered secret is also scrubbed in its JSON-escaped form", async () => {
-  const { registerSecret, scrub } = await load()
-  const secret = fabricate("\n")
+test("a registered secret is also scrubbed in its JSON-escaped form (a key whose segments are all shorter than the floor, so only the escaped form can match)", async () => {
+  const { registerSecret, scrub, MIN_SECRET_CHARS } = await load()
+  const secret = ["ab", "cd", "ef"].join("\n")
+  assert.ok(secret.length >= MIN_SECRET_CHARS, "precondition: the whole value is registrable")
+  assert.ok(secret.split("\n").every((segment) => segment.length < MIN_SECRET_CHARS), "precondition: no segment is registrable")
   registerSecret(secret)
   const escaped = JSON.stringify(secret).slice(1, -1)
-  assert.ok(escaped.includes("\\n"), "precondition: the escaped form differs from the raw form")
+  assert.ok(escaped.includes("\\n") && escaped !== secret, "precondition: the escaped form differs from the raw form")
   const out = scrub(`logged as ${escaped} here`)
-  assert.ok(!out.includes(escaped), out)
-  assert.ok(out.includes("[REDACTED]"), out)
+  assert.equal(out, "logged as [REDACTED] here")
 })
 
 test("every whitespace or control-character separated segment of length >= 8 is scrubbed on its own", async () => {
@@ -86,6 +87,13 @@ test("scrub redacts any Bearer credential even when never registered", async () 
   assert.equal(scrub("header was Bearer unregisteredcredential123 ok"), "header was Bearer [REDACTED] ok")
   assert.equal(scrub("Bearer   spaced-out-credential"), "Bearer [REDACTED]")
   assert.equal(scrub("two Bearer aaaa and Bearer bbbb"), "two Bearer [REDACTED] and Bearer [REDACTED]")
+})
+
+test("the Bearer backstop is case-insensitive: an unregistered lower- or mixed-case bearer credential is scrubbed", async () => {
+  const { scrub } = await load()
+  assert.equal(scrub("sent bearer unregisteredcredential123 ok"), "sent Bearer [REDACTED] ok")
+  assert.equal(scrub("BEARER   UPPERCASECREDENTIAL"), "Bearer [REDACTED]")
+  assert.equal(scrub("a BeArEr mixedcasecredential z"), "a Bearer [REDACTED] z")
 })
 
 test("scrub is idempotent", async () => {
@@ -200,8 +208,11 @@ test("redactValue is depth-bounded: a very deep structure terminates and leaks n
   for (let i = 0; i < 500; i += 1) deep = { next: deep }
   let chain = new Error(`deep ${secret}`)
   for (let i = 0; i < 500; i += 1) chain = new Error(`link ${i}`, { cause: chain })
-  assert.ok(!JSON.stringify(redactValue(deep)).includes(secret))
-  assert.ok(!JSON.stringify(redactValue(chain)).includes(secret))
+  const deepOut = JSON.stringify(redactValue(deep))
+  const chainOut = JSON.stringify(redactValue(chain))
+  assert.ok(!deepOut.includes(secret) && !chainOut.includes(secret))
+  assert.ok(deepOut.includes("[max-depth]"), "the bound is visible as a placeholder, not a silent truncation")
+  assert.ok(chainOut.includes("[max-depth]"), "the bound is visible in an Error cause chain too")
 })
 
 test("redactValue replaces Buffers and typed arrays with a fixed placeholder", async () => {

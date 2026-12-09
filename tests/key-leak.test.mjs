@@ -210,6 +210,7 @@ const MALFORMED = [
   { name: "an interior space", reason: "whitespace", key: (n) => makeKey(n, " ") },
   { name: "a non-ASCII character", reason: "non-ascii", key: (n) => `${makeKey(n)}\u00e9` },
   { name: "a 10k-character key", reason: "too-long", key: (n) => makeLongKey(n) },
+  { name: "a key shorter than the scrubbing floor (7 characters)", reason: "too-short", key: (n) => `sh${String(n).padStart(3, "0")}xy` },
 ]
 
 MALFORMED.forEach(({ name, reason, key }, i) => {
@@ -363,25 +364,70 @@ function sourceFiles() {
 }
 const sources = new Map(sourceFiles().map((file) => [file, readFileSync(join(REPO, file), "utf-8")]))
 
-function discoveredEvents() {
-  const names = new Set()
-  let sites = 0
-  for (const text of sources.values()) {
-    for (const match of text.matchAll(/logLine\(\{\s*event:\s*"([^"]+)"/g)) {
-      names.add(match[1])
-      sites += 1
+// logLine(...) call sites, counted in code (comments skipped) so that a new
+// call site can never go unexamined. A site is LITERAL when it opens with
+// `logLine({ event: "<name>"`; every other site must be named in
+// NON_LITERAL_SITES with the reason it is safe to enumerate by its source.
+const NON_LITERAL_SITES = [
+  {
+    file: "index.js",
+    startsWith: "logLine({ ...log,",
+    reason: "retry hook: the decision log object is built by decideRetry in src/holds.js, whose event names are literals the scan also collects; the end-to-end retry test drives this exact site",
+  },
+]
+
+function logLineCallSites() {
+  const literal = []
+  const nonLiteral = []
+  for (const [file, text] of sources) {
+    const code = codeLines(text).map((l) => l.text).join("\n")
+    for (const match of code.matchAll(/\blogLine\(/g)) {
+      const before = code.slice(Math.max(0, match.index - 9), match.index)
+      if (/function\s$/.test(before)) continue // the definition, not a call
+      const snippet = code.slice(match.index, match.index + 60)
+      ;(/^logLine\(\{\s*event:\s*"/.test(snippet) ? literal : nonLiteral).push({ file, snippet })
     }
   }
-  return { names: [...names].sort(), sites }
+  return { literal, nonLiteral }
 }
 
-test("the event-name scan finds the call sites that exist today (it cannot silently go empty)", () => {
-  const { names, sites } = discoveredEvents()
-  assert.ok(sites >= 30, `expected at least 30 logLine event call sites, found ${sites}`)
-  assert.ok(names.length >= 28, `expected at least 28 distinct event names, found ${names.length}: ${names.join(", ")}`)
-  for (const expected of ["request_error", "pool_entries_dropped", "pool_reloaded", "key_rotated"]) {
-    assert.ok(names.includes(expected), `the scan must find ${expected}`)
+// Every event name that appears as a string literal in the shipped sources:
+// the logLine literal sites plus the log objects src/holds.js hands back.
+function discoveredEvents() {
+  const names = new Set()
+  for (const text of sources.values()) {
+    for (const { text: code } of codeLines(text)) {
+      for (const match of code.matchAll(/\bevent:\s*"([^"]+)"/g)) names.add(match[1])
+    }
   }
+  return { names: [...names].sort(), sites: logLineCallSites() }
+}
+
+test("the call-site scan is exhaustive: literal sites plus the named non-literal sites account for EVERY logLine( call in the shipped sources", () => {
+  const { literal, nonLiteral } = logLineCallSites()
+  assert.ok(literal.length > 0, "the scan must find literal call sites (it cannot silently go empty)")
+  const unaccounted = nonLiteral.filter((site) => !NON_LITERAL_SITES.some((allowed) => allowed.file === site.file && site.snippet.startsWith(allowed.startsWith)))
+  assert.deepEqual(unaccounted, [], `logLine call sites that are neither literal-event nor allowlisted (add the site to NON_LITERAL_SITES with a reason, or give it a literal event name):\n${JSON.stringify(unaccounted, null, 2)}`)
+  for (const allowed of NON_LITERAL_SITES) {
+    const hits = nonLiteral.filter((site) => site.file === allowed.file && site.snippet.startsWith(allowed.startsWith))
+    assert.equal(hits.length, 1, `the allowlisted site ${allowed.file}: ${allowed.startsWith} must exist exactly once (${allowed.reason})`)
+    assert.ok(allowed.reason.length > 0)
+  }
+  assert.equal(literal.length + NON_LITERAL_SITES.length, literal.length + nonLiteral.length, "every call is accounted for")
+  // Every source file that imports logLine must actually call it: an import-only match would mean the scan lost a file.
+  for (const [file, text] of sources) {
+    if (!/import\s*\{[^}]*\blogLine\b/.test(text)) continue
+    const calls = [...literal, ...nonLiteral].filter((site) => site.file === file).length
+    assert.ok(calls > 0, `${file} imports logLine but the scan found no call sites in it`)
+  }
+})
+
+test("the event-name scan covers every literal logLine event name (no hand-copied floor)", () => {
+  const { names, sites } = discoveredEvents()
+  const literalNames = new Set(sites.literal.map((site) => /event:\s*"([^"]+)"/.exec(site.snippet)?.[1]))
+  assert.ok(literalNames.size > 0 && !literalNames.has(undefined), "every literal site yields an event name")
+  for (const name of literalNames) assert.ok(names.includes(name), `the enumerated names must include ${name}`)
+  assert.ok(names.length >= literalNames.size, "the union of event literals is at least the logLine literal set")
 })
 
 // Every field slot of a log line set to the malformed key, in every shape the
@@ -458,16 +504,47 @@ test("property: a throwing getter field is reported as unreadable and never leak
   assertNoKeyIn("hostile getter output", key, output)
 })
 
-test("property: when redaction itself throws the line is dropped - never written unscrubbed - and logLine does not throw", async () => {
+test("property: when redaction itself throws the line is dropped - fail CLOSED - never written from the raw object", async () => {
   const key = makeKey(132, "\n")
   const providerID = "zai-max-leak-prop-proxy"
   writePool(providerID, [{ label: "prop", apiKey: key }])
-  await rejectionOf(hooks.get("http.request")(reqEvent(providerID)))
-  const hostile = new Proxy({ event: "hostile_proxy", providerID, key }, { ownKeys() { throw new Error(`ownKeys ${key}`) } })
+  await rejectionOf(hooks.get("http.request")(reqEvent(providerID))) // registers the refused key
+  // redactValue throws on this value (its Error check reads the prototype), yet JSON.stringify of the SAME value
+  // succeeds and would carry the key: only a logger that fails closed survives it.
+  const hostile = new Proxy({ leaked: key }, { getPrototypeOf() { throw new Error(`prototype read ${key}`) } })
+  const rawJson = JSON.stringify({ nested: hostile })
+  assert.ok(rawJson.includes(JSON.stringify(key).slice(1, -1)), "precondition: the unredacted serialization WOULD contain the key")
+  const before = readLog().length
   const { output } = await captured(async () => assert.doesNotThrow(() => logLine({ event: "hostile_proxy", providerID, nested: hostile })))
+  assert.equal(readLog().length, before, "no line at all is written when redaction fails")
   assert.ok(!readLog().some((l) => l.event === "hostile_proxy"), "the line is dropped")
   assertNoKeyIn("dropped line log", key, readLogText())
   assertNoKeyIn("dropped line output", key, output)
+})
+
+test("the real retry hook's log line (the spread call site in index.js) scrubs a registered key carried in a field", async () => {
+  const providerID = "zai-max-leak-retry"
+  const key = makeKey(141, "\n")
+  writePool(providerID, [{ label: "retry", apiKey: key }])
+  await rejectionOf(hooks.get("http.request")(reqEvent(providerID))) // the refused pool registers the key
+  const { output } = await captured(async () => {
+    for (const status of [429, 401, 500]) {
+      const event = {
+        sessionID: `sess-${key}`,
+        agent: "build",
+        model: { providerID, id: "glm-5.3-flash", variant: "default" },
+        error: { type: "provider.rate-limit", message: `upstream said ${key}`, status },
+        attempt: 2,
+        decision: undefined,
+      }
+      await hooks.get("retry")(event)
+    }
+  })
+  const retryLines = readLog().filter((l) => l.providerID === providerID && l.attempt === 2)
+  assert.ok(retryLines.length >= 3, `the retry hook logged ${retryLines.length} lines through the real call site`)
+  assert.ok(retryLines.every((l) => l.sessionID === "sess-[REDACTED]"), JSON.stringify(retryLines.map((l) => l.sessionID)))
+  assertNoKeyIn("retry log", key, readLogText())
+  assertNoKeyIn("retry output", key, output)
 })
 
 // ------------------------------- structural choke-point assertions (source)

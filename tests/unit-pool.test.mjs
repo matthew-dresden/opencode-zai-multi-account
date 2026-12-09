@@ -15,7 +15,9 @@ const LOG = join(work, "pool.log")
 process.env.ZAI_ACCOUNTS_DIR = work
 process.env.ZAI_MULTI_ACCOUNT_LOG = LOG
 
-const { inspectPool, getPool, loadPool, poolUnusableDetail, watchPool, disposeWatchers, discoverPoolProviders, pathOf } = await import("../src/pool.js")
+const { inspectPool, getPool, loadPool, poolUnusableDetail, watchPool, disposeWatchers, discoverPoolProviders, pathOf, MAX_INVALID_KEYS_LISTED } = await import("../src/pool.js")
+const { apiKeyMaxChars, API_KEY_MAX_CHARS_DEFAULT } = await import("../src/config.js")
+const { MIN_SECRET_CHARS } = await import("../src/redact.js")
 const { cooldown, disable } = await import("../src/rotation.js")
 const { poolPath, ssmCommand } = await import("../src/config.js")
 
@@ -71,11 +73,12 @@ test("inspectPool accepts the documented {accounts:[...]} envelope and keeps lab
   assert.deepEqual(inspected.droppedIndices, [])
 })
 
-test("inspectPool keeps a custom label and type, and a one-character apiKey is still usable", () => {
-  const inspected = inspectPool([{ label: "team-a", type: "max-plan", apiKey: "k" }, { label: "team-b", type: "lite", apiKey: "kk" }])
+test("inspectPool keeps a custom label and type, and an apiKey of exactly the minimum length is still usable", () => {
+  const minimal = "k".repeat(MIN_SECRET_CHARS)
+  const inspected = inspectPool([{ label: "team-a", type: "max-plan", apiKey: minimal }, { label: "team-b", type: "lite", apiKey: `${minimal}k` }])
   assert.deepEqual(inspected.accounts, [
-    { label: "team-a", type: "max-plan", apiKey: "k", fileIndex: 0 },
-    { label: "team-b", type: "lite", apiKey: "kk", fileIndex: 1 },
+    { label: "team-a", type: "max-plan", apiKey: minimal, fileIndex: 0 },
+    { label: "team-b", type: "lite", apiKey: `${minimal}k`, fileIndex: 1 },
   ])
   assert.deepEqual(inspected.droppedIndices, [])
 })
@@ -161,7 +164,7 @@ test("inspectPool records each kept account's zero-based position in the file (f
 })
 
 test("inspectPool numbers default labels by position among kept accounts, not by file index", () => {
-  assert.deepEqual(inspectPool([{ apiKey: "" }, { apiKey: "k-0001" }]).accounts.map((a) => a.label), ["key-1"])
+  assert.deepEqual(inspectPool([{ apiKey: "" }, { apiKey: "key-k-0001" }]).accounts.map((a) => a.label), ["key-1"])
   const gap = inspectPool([{ apiKey: "key-a-0001" }, { label: "dropped" }, { apiKey: "key-b-0001" }])
   assert.deepEqual(gap.droppedIndices, [1])
   assert.deepEqual(gap.accounts.map((a) => a.label), ["key-1", "key-2"])
@@ -1399,7 +1402,7 @@ for (const [code, loud] of [["ENOENT", false], ["ENOTDIR", true], ["EACCES", tru
 
 // --- apiKey shape validation (refuse the whole pool; never echo key text) ---
 
-const { apiKeyMaxChars } = await import("../src/config.js")
+
 
 // Fabricated, non-secret-shaped fixture key: pieces joined at runtime.
 function shapeKey(n, separator = "") {
@@ -1468,7 +1471,7 @@ test("ZAI_API_KEY_MAX_CHARS moves the too-long boundary, read lazily at inspecti
   const key = "m".repeat(20)
   await withEnv({ ZAI_API_KEY_MAX_CHARS: "19" }, () => assert.deepEqual(inspectPool([{ apiKey: key }]).invalidKeys, [{ index: 0, reason: "too-long" }]))
   await withEnv({ ZAI_API_KEY_MAX_CHARS: "20" }, () => assert.deepEqual(inspectPool([{ apiKey: key }]).invalidKeys, []))
-  await withEnv({ ZAI_API_KEY_MAX_CHARS: null }, () => assert.equal(apiKeyMaxChars(), 512))
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: null }, () => assert.equal(apiKeyMaxChars(), API_KEY_MAX_CHARS_DEFAULT))
 })
 
 test("loadPool refuses a pool with a malformed key: typed invalid-key failure naming only index and reason, never key text", () => {
@@ -1491,12 +1494,13 @@ test("loadPool refuses a pool with a malformed key: typed invalid-key failure na
   for (const piece of [...bad.split("\n"), shapeKey(18), shapeKey(19)]) assert.ok(!raw.includes(piece), `the log must not contain ${piece}`)
 })
 
-test("invalid-key detail is bounded: at most 10 entries are listed, then 'and N more'", () => {
+test("invalid-key detail is bounded: at most MAX_INVALID_KEYS_LISTED entries are listed, then 'and N more'", () => {
   const id = "zai-max-pool-invalid-many"
-  const accounts = Array.from({ length: 13 }, (_, i) => ({ apiKey: shapeKey(100 + i, " ") }))
+  const extra = 3
+  const accounts = Array.from({ length: MAX_INVALID_KEYS_LISTED + extra }, (_, i) => ({ apiKey: shapeKey(100 + i, " ") }))
   writeRaw(id, JSON.stringify({ accounts }))
   const pool = loadPool(id, { force: true })
-  const expected = `${Array.from({ length: 10 }, (_, i) => `entry ${i} (whitespace)`).join(", ")}, and 3 more`
+  const expected = `${Array.from({ length: MAX_INVALID_KEYS_LISTED }, (_, i) => `entry ${i} (whitespace)`).join(", ")}, and ${extra} more`
   assert.equal(pool.loadFailure.detail, expected)
 })
 
@@ -1515,4 +1519,90 @@ test("invalid-key stays cached until the pool file's mtime moves, then a fixed f
   const fixed = loadPool(id)
   assert.equal(fixed.loadFailure, null)
   assert.deepEqual(fixed.accounts.map((a) => a.apiKey), [shapeKey(21)])
+})
+
+// --- too-short, and the exact character-class boundaries ---
+
+test("inspectPool: a key one character below MIN_SECRET_CHARS is refused as too-short, exactly MIN_SECRET_CHARS is accepted", () => {
+  const below = "k".repeat(MIN_SECRET_CHARS - 1)
+  const exact = "k".repeat(MIN_SECRET_CHARS)
+  assert.deepEqual(inspectPool([{ apiKey: below }]).invalidKeys, [{ index: 0, reason: "too-short" }])
+  assert.deepEqual(inspectPool([{ apiKey: exact }]).invalidKeys, [])
+  assert.deepEqual(inspectPool([{ apiKey: exact }]).accounts.map((a) => a.apiKey), [exact])
+  assert.deepEqual(inspectPool([{ apiKey: "k" }]).invalidKeys, [{ index: 0, reason: "too-short" }], "a one-character key is refused too")
+})
+
+test("inspectPool: a too-short key refuses the whole pool and the empty string stays a plain drop", () => {
+  const inspected = inspectPool([{ apiKey: shapeKey(30) }, { apiKey: "k".repeat(MIN_SECRET_CHARS - 1) }, { apiKey: "" }])
+  assert.deepEqual(inspected.accounts, [])
+  assert.deepEqual(inspected.invalidKeys, [{ index: 1, reason: "too-short" }])
+  assert.deepEqual(inspected.droppedIndices, [2])
+})
+
+test("inspectPool precedence keeps too-short last: a short key that is also a control character, space or non-ASCII reports that class", () => {
+  assert.equal(inspectPool([{ apiKey: "a\nb" }]).invalidKeys[0].reason, "control-character")
+  assert.equal(inspectPool([{ apiKey: "a b" }]).invalidKeys[0].reason, "whitespace")
+  assert.equal(inspectPool([{ apiKey: "a\u00e9" }]).invalidKeys[0].reason, "non-ascii")
+  assert.equal(inspectPool([{ apiKey: "abc" }]).invalidKeys[0].reason, "too-short")
+})
+
+test("inspectPool character-class boundaries: 0x1f is a control character, 0x20 whitespace, 0x21 and 0x7e are accepted, 0x7f is a control character, 0x80 is non-ascii", () => {
+  const body = "k".repeat(MIN_SECRET_CHARS - 1)
+  const reasonOf = (code) => inspectPool([{ apiKey: body + String.fromCharCode(code) }]).invalidKeys[0]?.reason ?? null
+  assert.equal(reasonOf(0x1f), "control-character")
+  assert.equal(reasonOf(0x20), "whitespace")
+  assert.equal(reasonOf(0x21), null)
+  assert.equal(reasonOf(0x7e), null)
+  assert.equal(reasonOf(0x7f), "control-character")
+  assert.equal(reasonOf(0x80), "non-ascii")
+})
+
+test("the invalid-key listing bound and the key-length default are single exported constants", () => {
+  assert.ok(Number.isInteger(MAX_INVALID_KEYS_LISTED) && MAX_INVALID_KEYS_LISTED > 0)
+  assert.ok(Number.isInteger(API_KEY_MAX_CHARS_DEFAULT) && API_KEY_MAX_CHARS_DEFAULT > MIN_SECRET_CHARS)
+})
+
+// --- a watch-triggered reload can never kill the host (round 1, item A) ---
+
+test("a watch-triggered reload that throws (ZAI_API_KEY_MAX_CHARS retuned invalid) is logged as request_error scope pool_reload and never escapes the timer", async () => {
+  const id = "zai-max-watch-reload-throws"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-wr-0001" }] }))
+  loadPool(id, { force: true })
+  const { w, watchFn } = capturingWatch()
+  watchPool(id, { watchFn })
+  const file = basename(poolPath(id))
+  const uncaught = []
+  const probe = (err) => uncaught.push(err)
+  process.once("uncaughtException", probe)
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    await withEnv({ ZAI_API_KEY_MAX_CHARS: "not-a-number" }, () => {
+      w.cb("change", file)
+      assert.doesNotThrow(() => mock.timers.tick(50), "the debounce callback must not throw out of the timer")
+    })
+  } finally {
+    mock.timers.reset()
+    process.removeListener("uncaughtException", probe)
+  }
+  assert.deepEqual(uncaught, [], "nothing reached uncaughtException")
+  const line = readLog().find((l) => l.event === "request_error" && l.scope === "pool_reload" && l.providerID === id)
+  assert.ok(line, "the failed reload is logged loudly")
+  assert.match(line.error, /^zai-multi-account: .*ZAI_API_KEY_MAX_CHARS/)
+  // Nothing is swallowed: the next read of the (touched) pool file re-reads, throws the ConfigError, and the request path fails loudly.
+  const path = poolPath(id)
+  utimesSync(path, new Date(), new Date(Date.now() + 240000))
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: "not-a-number" }, () => {
+    assert.throws(() => loadPool(id), (err) => err.name === "ConfigError" && /ZAI_API_KEY_MAX_CHARS/.test(err.message))
+  })
+})
+
+test("the pool load path reads no numeric knob other than ZAI_API_KEY_MAX_CHARS (an invalid other knob cannot break a load or a watch reload)", async () => {
+  const id = "zai-max-load-other-knobs"
+  writeRaw(id, JSON.stringify({ accounts: [{ apiKey: "key-ok-0002" }] }))
+  const others = ["ZAI_QUOTA_WAIT_MAX_MS", "ZAI_QUOTA_POLL_MS", "ZAI_MAX_RETRY_ATTEMPTS", "ZAI_ROTATE_COOLDOWN_MS"]
+  const invalid = Object.fromEntries(others.map((variable) => [variable, "not-a-number"]))
+  await withEnv(invalid, () => {
+    assert.doesNotThrow(() => loadPool(id, { force: true }))
+    assert.deepEqual(getPool(id).accounts.map((a) => a.apiKey), ["key-ok-0002"])
+  })
 })

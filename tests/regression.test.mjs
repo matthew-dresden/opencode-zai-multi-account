@@ -168,7 +168,7 @@ const NUMERIC_KNOBS = [
   { variable: "ZAI_QUOTA_POLL_MS", getter: "quotaPollMs", dflt: 300000 },
   { variable: "ZAI_MAX_RETRY_ATTEMPTS", getter: "maxRetryAttempts", dflt: 24 },
   { variable: "ZAI_ROTATE_COOLDOWN_MS", getter: "cooldownMs", dflt: 60000 },
-  { variable: "ZAI_API_KEY_MAX_CHARS", getter: "apiKeyMaxChars", dflt: 512 },
+  { variable: "ZAI_API_KEY_MAX_CHARS", getter: "apiKeyMaxChars", dflt: config.API_KEY_MAX_CHARS_DEFAULT },
 ]
 // Unit-suffixed, comma-separated and trailing-garbage values are invalid: only a bare JavaScript number is accepted.
 const INVALID_VALUES = ["soon", "-5", "0", "Infinity", "NaN", "", "   ", "12abc", "5ms", "30 s", "1,000", "1_000", "1 000", "5 apples", "1e999"]

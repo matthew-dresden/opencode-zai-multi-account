@@ -123,10 +123,13 @@ export function cooldownMs() {
   return numericEnv("ZAI_ROTATE_COOLDOWN_MS", 60000)
 }
 
+// Default for ZAI_API_KEY_MAX_CHARS (below).
+export const API_KEY_MAX_CHARS_DEFAULT = 512
+
 // ZAI_API_KEY_MAX_CHARS: the longest apiKey (in characters) a pool file may
 // carry; a longer key is refused at load as `too-long` (default 512).
 export function apiKeyMaxChars() {
-  return numericEnv("ZAI_API_KEY_MAX_CHARS", 512)
+  return numericEnv("ZAI_API_KEY_MAX_CHARS", API_KEY_MAX_CHARS_DEFAULT)
 }
 
 // Evaluates every numeric knob once so an invalid value fails the plugin

@@ -904,6 +904,20 @@ test("log lines mask keys to a short tail and never carry full key material or a
   assert.equal(disabled.keyPrefix, "****...9999")
 })
 
+// --- ZAI_API_KEY_MAX_CHARS retuned invalid at runtime: the request path fails loudly ---
+
+test("ZAI_API_KEY_MAX_CHARS retuned invalid at runtime: the next request after the pool file changes fails with the ConfigError, logged as scope resolve", async () => {
+  writePool("zai-max-retune-keymax", [{ label: "r1", type: "plan", apiKey: "retune-keymax-alpha-1" }])
+  await withEnv({ ZAI_API_KEY_MAX_CHARS: "not-a-number" }, async () => {
+    writePool("zai-max-retune-keymax", [{ label: "r1", type: "plan", apiKey: "retune-keymax-alpha-2" }]) // the mtime moves: the next read re-inspects
+    const thrown = await rejectionOf(hooks.get("http.request").cb(reqEvent("zai-max-retune-keymax")))
+    assert.ok(thrown instanceof ConfigError, `expected a ConfigError, got ${thrown?.constructor?.name}`)
+    assert.match(thrown.message, /ZAI_API_KEY_MAX_CHARS/)
+    const logged = readLog().filter((l) => l.event === "request_error" && l.providerID === "zai-max-retune-keymax" && l.scope === "resolve").pop()
+    assert.equal(logged?.error, thrown.message)
+  })
+})
+
 // --- runtime retune to an invalid numeric knob ---
 
 test("runtime retune to an invalid knob fails the auth path loudly and is logged", async () => {

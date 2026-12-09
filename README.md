@@ -27,12 +27,13 @@ needed). Each provider draws from the GLM Coding Max subscription endpoint
   usable key raises a loud plugin-attributed error (see the error contract
   below). This replaces the v1 empty-pool fail-soft passthrough and the
   `getAuth()` fallback: no silent unauthenticated requests, ever.
-- **Key material never leaks** - every pool apiKey is registered with one
-  scrubbing choke point (`src/redact.js`) before it is validated; every
-  thrown error and every log line is scrubbed there, so a key (even a
-  rejected, malformed one) cannot reach an error message, a stack, a cause
-  chain, the log, or stderr. A malformed key is reported only by pool file,
-  entry index, and reason class.
+- **Key material is scrubbed at one choke point** - every string `apiKey` in
+  a pool file that parses and holds an accounts array is registered with the
+  scrubber (`src/redact.js`) before it is validated, so even a rejected key is
+  covered. Every error the plugin builds and every log line is scrubbed
+  there: a registered key is replaced by `[REDACTED]` in error messages,
+  stacks, cause chains, the log and stderr. The guarantees and their limits are listed under Logging. A
+  malformed key is reported only by pool file, entry index, and reason class.
 - **Host allowlist gate (fail-closed)** - the `Authorization` injection only
   happens when the request URL's host is one of the z.ai hosts the provider
   config declares (`api.z.ai`); any other host passes through untouched: no
@@ -86,8 +87,8 @@ full evidence is in [SPIKE-RESULTS.md](SPIKE-RESULTS.md). Highlights:
 
 When a request reaches any `zai-max-*` provider whose pool cannot serve it -
 missing file, empty pool, unreadable/corrupt/invalid pool file, a malformed
-apiKey, no entry with a usable key, all keys hard-disabled, or the all-cooling hold budget
-exhausted - the plugin raises:
+apiKey, no entry with a usable key, all keys hard-disabled, or the
+all-cooling hold budget exhausted - the plugin raises:
 
 ```
 zai-multi-account: provider "<providerID>" has no usable keys: pool file
@@ -105,7 +106,7 @@ provider, path, and SSM remediation:
 | file cannot be read (a stat failure other than ENOENT, or any read failure, e.g. `EISDIR`, `EACCES`) | `is unreadable (<errno message>); check the path and its permissions` |
 | file is not valid JSON | `is corrupt (not valid JSON); fix or re-derive it` |
 | JSON is neither an array nor an object with an `accounts` array | `has an invalid shape (...); fix or re-derive it` |
-| any entry's `apiKey` is malformed (see Key pool file) | `has an invalid apiKey: entry 1 (control-character), entry 3 (too-long) (never echoed); fix or re-derive it` |
+| any entry's `apiKey` is malformed (see Key pool file); the entry numbers are zero-based positions in the file, like `droppedIndices` | `has an invalid apiKey: entry 1 (control-character), entry 3 (too-long) (never echoed); fix or re-derive it` |
 | entries exist but none has a usable `apiKey` | `has N entries but none has a usable apiKey (a non-empty string); fix or re-derive it` |
 
 The corrupt text is fixed on purpose: the JSON parser's own message can echo
@@ -175,17 +176,22 @@ A file that cannot be used at all is classified on load:
   and every request fails fast. The `detail` names only the entry index and
   the reason class, e.g. `entry 1 (control-character), entry 3 (too-long)`
   (at most 10 entries are listed, then `and N more`); key text is never
-  echoed anywhere.
+  echoed anywhere. Entry numbers are zero-based positions in the pool file
+  (the same numbering as `droppedIndices`).
   `corrupt`, `invalid-shape` and `invalid-key` stay cached until the file's
   mtime moves.
 
-An `apiKey` must be visible ASCII only (`0x21`-`0x7E`) and at most
-`ZAI_API_KEY_MAX_CHARS` characters (default 512). Reason classes, in
-precedence order: `too-long`; `control-character` (any character below `0x20`
-or `0x7f`: NUL, CR, LF, TAB, DEL); `whitespace` (a space); `non-ascii` (above
-`0x7e`). The check runs on every load, so a changed `ZAI_API_KEY_MAX_CHARS`
-applies when the pool file next reloads. Entries with a missing or empty
-`apiKey` keep the drop behavior above and are not an `invalid-key` refusal.
+An `apiKey` must be visible ASCII only (`0x21`-`0x7E`), at least 8
+characters, and at most `ZAI_API_KEY_MAX_CHARS` characters (default 512).
+Reason classes, in precedence order: `too-long`; `control-character` (any
+character below `0x20` or `0x7f`: NUL, CR, LF, TAB, DEL); `whitespace` (a
+space); `non-ascii` (above `0x7e`); `too-short` (fewer than 8 characters: the
+scrubber ignores anything shorter, so such a key is refused rather than left
+unscrubbable; real Z.AI keys are never that short). The check runs whenever
+the pool file is (re)loaded, so a changed `ZAI_API_KEY_MAX_CHARS` applies when
+the file next reloads, and an already-refused pool stays refused until the
+pool file's mtime changes. Entries with a missing or empty `apiKey` keep the
+drop behavior above and are not an `invalid-key` refusal.
 
 Each logs a `request_error` line with `scope: "pool_load"` and these fields:
 `providerID`, `cause` (the kind above), `code` (the errno code, `unreadable`
@@ -281,7 +287,8 @@ where one applies; none carries key material):
 | Event | Fields | Meaning |
 | --- | --- | --- |
 | `request_error` with `scope: "pool_load"` | `providerID`, `cause`, `code`, `detail`, `path` | the pool file could not be used; `cause` is one of `unreadable`, `corrupt`, `invalid-shape`, `invalid-key` (see Key pool file) |
-| `request_error` with `scope: "auth"` | `providerID`, `sessionID`, `error` | the host refused the key as an `Authorization` header value; `error` names the provider, account label, pool file index and pool file plus `reason: invalid-header-value`, never any part of the key; the logged text is the thrown text |
+| `request_error` with `scope: "pool_reload"` | `providerID`, `error` | a watch-triggered pool reload threw (for example `ZAI_API_KEY_MAX_CHARS` retuned to an invalid value, or the secret registry is full). It is logged instead of escaping the watcher timer; the failed load records no mtime, so the next request re-reads a changed pool file and fails with the same error |
+| `request_error` with `scope: "auth"` | `providerID`, `sessionID`, `error` | the host refused the key as an `Authorization` header value; `error` names the provider, account label, the zero-based index in the pool file and the pool file, plus `reason: invalid-header-value`, never any part of the key; the logged text is the thrown text |
 | `request_error` with `scope: "limits"` | `providerID`, `sessionID`, `error` | the request was refused by the limiter (budget exhausted) or the limits document is present but invalid/unreadable; the logged text is the thrown text |
 | `pool_entries_dropped` | `providerID`, `path`, `droppedCount`, `droppedIndices`, `reason` | entries without usable key material were dropped (`reason` is `missing-or-empty-string-apiKey`; `droppedIndices` are zero-based file positions); logged on every load that drops any |
 | `pool_watch_failed` | `providerID`, `dir`, `code`, `error`, `remediation` | fs.watch could not start for a reason other than the pool directory not existing yet; logged once per provider and code. The mtime re-check on read still applies, but live reload is off |
@@ -294,21 +301,42 @@ where one applies; none carries key material):
 | `limiter_exhausted` | `providerID`, `cap`, `waited`, `budgetMs` | the waiter's budget expired; the request is rejected, the cap is never bypassed |
 | `limiter_release_cap_unreadable` | `providerID`, `cause` | a response's release could not read the cap (`cause` is `config_error` for an invalid/unreadable limits document, `unexpected` otherwise); the slot was freed and no waiter was admitted. Never carries document content |
 
-Key material never appears in a thrown error or a log line. Errors and logs
-are scrubbed at one choke point (`src/redact.js`): every pool `apiKey` is
-registered before validation (so a rejected key is covered too), error texts
-are scrubbed when built, and every log line is redacted - strings, object
-keys, and whole `Error` objects including their `stack` and `cause` chain -
-before it is serialized. A line that cannot be redacted is dropped, never
-written unscrubbed. The only key-derived text is the masked tail in the
-`keyPrefix` field: `****...` plus the final 4 characters (`MASK_VISIBLE_CHARS`)
-of a key at least 16 characters long (`MASK_MIN_LENGTH`), e.g. `****...9999`; a
-shorter key shows only `****`. Counting is
-by Unicode code point, and no leading character is ever shown. A key the host
-refuses as a header value fails with `http.request auth failed ... (reason:
-invalid-header-value)`, which names the provider, account label, pool file
-index and pool file, and nothing of the key. A key the plugin refused at load
-is reported only by pool file, entry index and reason class.
+Key material handling, and what it does and does not guarantee:
+
+- **Registration.** Every string `apiKey` in a pool file that parses and holds
+  an accounts array is registered with the scrubber (`src/redact.js`) before
+  it is validated, so a rejected key is covered too. For each key the
+  scrubber also knows its JSON-escaped form and up to 16 whitespace- or
+  control-character-separated segments of at least 8 characters. Values and segments shorter than 8
+  characters are never registered (they would garble ordinary text), which is
+  why a key shorter than 8 characters is refused as `too-short`.
+- **Scrubbing.** Error texts are scrubbed when built (`pluginError`,
+  `ConfigError`, `errText`), and every log line is redacted - strings, object
+  keys, and whole `Error` objects including their `stack`, `cause` chain and
+  `AggregateError` members - before it is serialized. A registered key is
+  replaced by `[REDACTED]`. A line that cannot be redacted is dropped, never
+  written unscrubbed.
+- **Backstop.** Any `Bearer <token>` (any letter case) is scrubbed even when
+  the token was never registered. A credential that is neither registered nor
+  in `Bearer` form is not recognised: the guarantee is "registered keys and
+  Bearer tokens", not "any secret-looking text".
+- **Bounds.** The registry holds at most 4096 strings and 1 MiB of
+  characters in total and never evicts. A key longer than
+  `ZAI_API_KEY_MAX_CHARS` is registered whole, without segments. A pool whose
+  keys cannot all be registered fails loudly at load with a `ConfigError`
+  naming the limit and the entry index (never key text); restart the host to
+  clear the registry.
+- **What a key may still show.** The only key-derived text is the masked tail
+  in the `keyPrefix` field (and in `to` of the `key_rotated` line the retry
+  hook logs on a 401/403 rotation): `****...` plus the final 4 characters
+  (`MASK_VISIBLE_CHARS`) of a key at least 16 characters long
+  (`MASK_MIN_LENGTH`), e.g. `****...9999`; a shorter key shows only `****`.
+  Counting is by Unicode code point, and no leading character is ever shown.
+- **Header failures.** A key the host refuses as a header value fails with
+  `http.request auth failed ... (reason: invalid-header-value)`, which names
+  the provider, account label, zero-based pool file index and pool file, and
+  nothing of the key. A key the plugin refused at load is reported only by
+  pool file, entry index and reason class.
 
 ## How it plugs in (opencode v2)
 
@@ -365,7 +393,7 @@ file and hold independently.
 | `ZAI_MAX_RETRY_ATTEMPTS` | `24` | total attempt bound per request before the error surfaces |
 | `ZAI_QUOTA_POLL_MS` | `300000` (5min) | retry interval for a quota hold when the server sent no `Retry-After` |
 | `ZAI_ROTATE_COOLDOWN_MS` | `60000` | how long a rate-limited (429) key is skipped during rotation |
-| `ZAI_API_KEY_MAX_CHARS` | `512` | longest `apiKey` (in characters) a pool file may carry; a longer key refuses the whole pool as `invalid-key` (`too-long`) |
+| `ZAI_API_KEY_MAX_CHARS` | `512` | longest `apiKey` (in characters) a pool file may carry; a longer key refuses the whole pool as `invalid-key` (`too-long`). Read each time the pool file is (re)loaded; an already-refused pool stays refused until the pool file's mtime changes |
 | `ZAI_QUOTA_WAIT_DISABLED` | unset (`1` disables) | disable hold-and-resume; a 429 surfaces to the host default retry policy |
 | `ZAI_MULTI_ACCOUNT_LOG` | unset | log file path (JSON lines, key material scrubbed, keys masked to a short tail); stderr when unset |
 
@@ -373,21 +401,25 @@ All values are read lazily at use time, so retuning applies without a
 restart or re-import.
 
 The five numeric knobs (`ZAI_QUOTA_WAIT_MAX_MS`, `ZAI_QUOTA_POLL_MS`,
-`ZAI_MAX_RETRY_ATTEMPTS`, `ZAI_ROTATE_COOLDOWN_MS`, `ZAI_API_KEY_MAX_CHARS`) are validated, never
-silently defaulted: **unset** uses the default above; **set** must be a finite
-number greater than 0. Anything else - non-numeric text, `0`, a negative
-number, `Infinity`, `NaN`, or a blank/whitespace-only value (blank counts as
-set, so it is invalid) - throws a `zai-multi-account:` error naming the
-variable, the offending value, and the fix (set a positive number, or unset it
-to use the default). The value is parsed with JavaScript `Number()` syntax, so
-decimal, exponent (`1e3`), hex/binary/octal prefixes (`0x10`, `0b101`, `0o17`)
-and surrounding whitespace are accepted, while unit suffixes (`5ms`), thousands
-separators (`1,000`, `1_000`) and trailing text are rejected, and the error
-echoes the JSON-quoted value cut at 64 characters followed by `...(truncated)`.
-The check runs at plugin load (`setup`), so a bad value
-fails the load before any request; a value retuned to an invalid one at runtime
-fails at the next use (the auth path throws, the guarded retry/response hooks
-log it and leave the host default in place).
+`ZAI_MAX_RETRY_ATTEMPTS`, `ZAI_ROTATE_COOLDOWN_MS`, `ZAI_API_KEY_MAX_CHARS`)
+are validated, never silently defaulted: **unset** uses the default above;
+**set** must be a finite number greater than 0. Anything else - non-numeric
+text, `0`, a negative number, `Infinity`, `NaN`, or a blank/whitespace-only
+value (blank counts as set, so it is invalid) - throws a `zai-multi-account:`
+error naming the variable, the offending value, and the fix (set a positive
+number, or unset it to use the default). The value is parsed with JavaScript
+`Number()` syntax, so decimal, exponent (`1e3`), hex/binary/octal prefixes
+(`0x10`, `0b101`, `0o17`) and surrounding whitespace are accepted, while unit
+suffixes (`5ms`), thousands separators (`1,000`, `1_000`) and trailing text
+are rejected, and the error echoes the JSON-quoted value cut at 64 characters
+followed by `...(truncated)`. The check runs at plugin load (`setup`), so a
+bad value fails the load before any request; a value retuned to an invalid one
+at runtime fails at the next use (the auth path throws, the guarded
+retry/response hooks log it and leave the host default in place). The one
+knob the pool load itself reads is `ZAI_API_KEY_MAX_CHARS`: retuned invalid at
+runtime, a watch-triggered reload logs `request_error` with
+`scope: "pool_reload"` rather than crashing the host, and the next request
+after the pool file changes fails with the `ConfigError`.
 
 ## Design notes
 

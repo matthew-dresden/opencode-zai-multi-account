@@ -1,27 +1,39 @@
 // The single scrubbing choke point for key material.
 //
-// Every pool apiKey the plugin sees is registered here (src/pool.js, before
-// any validation, so even a REJECTED key is covered). Every error the plugin
-// constructs (src/log.js pluginError, src/config.js ConfigError) and every
-// log line (src/log.js logLine) is routed through scrub()/redactValue(), so a
-// key can never reach a thrown message, a stack, a cause chain, the JSONL log,
-// or stderr - whatever code path produced the text.
+// Every pool apiKey the plugin inspects is registered here (src/pool.js,
+// before any validation, so even a REJECTED key is covered). Every error the
+// plugin constructs (src/log.js pluginError, src/config.js ConfigError) and
+// every log line (src/log.js logLine) is routed through scrub()/redactValue(),
+// so a registered key does not reach a thrown message, a stack, a cause chain,
+// the JSONL log, or stderr, whatever code path produced the text.
 //
 // Dependency-free and import-cycle-free by design: config.js, log.js and
 // pool.js import this module; it imports none of them.
 //
 // What is registered for each secret: the value itself, its JSON-escaped form
-// (how a serialized log line carries control characters), and every
-// whitespace/control-character separated segment of at least
-// MIN_SECRET_CHARS characters (a malformed key echoed by a runtime may be
-// split or re-wrapped, but each long piece is still recognisable). Values and
-// segments shorter than MIN_SECRET_CHARS are NOT registered: replacing a
-// handful of characters everywhere would garble ordinary log text, and no
-// real credential is that short. maskKey already treats such text as
-// non-key material.
+// (how a serialized log line carries control characters), and up to
+// MAX_SEGMENTS_PER_SECRET whitespace/control-character separated segments of
+// at least MIN_SECRET_CHARS characters (a malformed key echoed by a runtime
+// may be split or re-wrapped, but each long piece is still recognisable).
+// A caller that already knows a value is over its length cap (and will be
+// refused) passes maxSegmentedChars: a longer value is registered whole with
+// no segments, so a megabyte of segments is never enumerated.
+//
+// MIN_SECRET_CHARS is the registration floor, stated once here: a value or
+// segment shorter than this is NOT registered (replacing a handful of
+// characters everywhere would garble ordinary log text). src/pool.js
+// therefore refuses any apiKey shorter than the floor (reason `too-short`),
+// so no live key can be unscrubbable.
+//
+// The registry is bounded and never evicts: it holds at most
+// MAX_REGISTRY_ENTRIES strings and MAX_REGISTRY_CHARS characters in total.
+// registerSecret registers a secret all-or-nothing and returns false when the
+// bound would be exceeded; the caller must fail loudly (src/pool.js throws a
+// ConfigError at pool load) rather than carry on with a key that cannot be
+// scrubbed. The registry is process-global; a restart clears it.
 //
 // Belt and braces for a credential that was never registered: any
-// `Bearer <non-space run>` is scrubbed regardless.
+// `Bearer <non-space run>` (any letter case) is scrubbed regardless.
 import { types } from "node:util"
 
 export const REDACTED = "[REDACTED]"
@@ -34,33 +46,56 @@ const UNPRINTABLE_PLACEHOLDER = "[unprintable]"
 // Shortest registered secret or segment (see the header comment).
 export const MIN_SECRET_CHARS = 8
 
+// Registry bounds (see the header comment).
+export const MAX_SEGMENTS_PER_SECRET = 16
+export const MAX_REGISTRY_ENTRIES = 4096
+export const MAX_REGISTRY_CHARS = 1048576
+
 // Nesting bound for redactValue: deep enough for any realistic cause chain,
 // finite so a hostile structure cannot stall a log call.
 const MAX_DEPTH = 16
 
 const SEGMENT_SEPARATOR = /[\s\u0000-\u001f\u007f]+/
-const BEARER = /Bearer\s+\S+/g
+const BEARER = /Bearer\s+\S+/gi
 
 const secrets = new Set()
-let ordered = [] // registered values, longest first; rebuilt when the set grows
+let registeredChars = 0
+let ordered = [] // registered values, longest first; rebuilt lazily by scrub
+let orderDirty = false
 
-function add(value) {
-  if (value.length < MIN_SECRET_CHARS || secrets.has(value)) return
-  secrets.add(value)
+// The number of registered strings (a test hook and an operability aid).
+export function registeredSecretCount() {
+  return secrets.size
 }
 
-// Registers a secret (and its derived forms). Non-strings and the empty
-// string are ignored.
-export function registerSecret(value) {
-  if (typeof value !== "string" || value.length === 0) return
-  const before = secrets.size
-  add(value)
-  add(JSON.stringify(value).slice(1, -1))
-  for (const segment of value.split(SEGMENT_SEPARATOR)) {
-    add(segment)
-    add(JSON.stringify(segment).slice(1, -1))
+// Registers a secret (and its derived forms), all or nothing. Non-strings and
+// the empty string are ignored (true). Returns false, registering nothing,
+// when the registry bound would be exceeded.
+export function registerSecret(value, { maxSegmentedChars = Infinity } = {}) {
+  if (typeof value !== "string" || value.length === 0) return true
+  const fresh = new Set()
+  const want = (candidate) => {
+    if (candidate.length >= MIN_SECRET_CHARS && !secrets.has(candidate)) fresh.add(candidate)
   }
-  if (secrets.size !== before) ordered = [...secrets].sort((a, b) => b.length - a.length)
+  want(value)
+  want(JSON.stringify(value).slice(1, -1))
+  if (value.length <= maxSegmentedChars) {
+    let segmentCount = 0
+    for (const segment of value.split(SEGMENT_SEPARATOR)) {
+      if (segment.length < MIN_SECRET_CHARS) continue
+      if (segmentCount === MAX_SEGMENTS_PER_SECRET) break
+      segmentCount += 1
+      want(segment)
+      want(JSON.stringify(segment).slice(1, -1))
+    }
+  }
+  let freshChars = 0
+  for (const candidate of fresh) freshChars += candidate.length
+  if (secrets.size + fresh.size > MAX_REGISTRY_ENTRIES || registeredChars + freshChars > MAX_REGISTRY_CHARS) return false
+  for (const candidate of fresh) secrets.add(candidate)
+  registeredChars += freshChars
+  if (fresh.size > 0) orderDirty = true
+  return true
 }
 
 function textOf(value) {
@@ -76,6 +111,10 @@ function textOf(value) {
 // credential with a fixed marker. Non-strings are coerced safely.
 export function scrub(text) {
   let out = textOf(text)
+  if (orderDirty) {
+    ordered = [...secrets].sort((a, b) => b.length - a.length)
+    orderDirty = false
+  }
   for (const secret of ordered) {
     if (out.includes(secret)) out = out.split(secret).join(REDACTED)
   }
