@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.1] - 2026-12-09
+
+### Fixed
+
+- scrub key material from every error and log line at one choke point (AzDO #3106) (#18)
+
 ## [2.1.0] - 2026-12-08
 
 ### Added

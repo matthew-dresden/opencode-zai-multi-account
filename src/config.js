@@ -8,6 +8,7 @@
 // blank included) throws a ConfigError - never a silent default.
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { scrub } from "./redact.js"
 
 // The plugin owns auth for every provider whose id starts with this prefix
 // (today: zai-max-brim, zai-max-accordion; tomorrow: any zai-max-*).
@@ -26,9 +27,19 @@ export const PLUGIN_ERROR_PREFIX = "zai-multi-account: "
 // accidental megabyte value cannot flood logs. Config values are not secrets.
 const MAX_ECHOED_VALUE_CHARS = 64
 
+// Key masking, declared once (src/log.js maskKey applies them): a key with
+// fewer than MASK_MIN_LENGTH characters reveals NOTHING (fixed placeholder);
+// a longer key reveals ONLY its last MASK_VISIBLE_CHARS characters - never any
+// leading character. Characters are Unicode code points, not UTF-16 units.
+export const MASK_MIN_LENGTH = 16
+export const MASK_VISIBLE_CHARS = 4
+
+// Every ConfigError message is scrubbed of registered key material at
+// construction (src/redact.js is the one choke point; ConfigError extends
+// Error directly, so it cannot go through log.js pluginError).
 export class ConfigError extends Error {
   constructor(message) {
-    super(`${PLUGIN_ERROR_PREFIX}${message}`)
+    super(scrub(`${PLUGIN_ERROR_PREFIX}${message}`))
     this.name = "ConfigError"
   }
 }
@@ -112,14 +123,25 @@ export function cooldownMs() {
   return numericEnv("ZAI_ROTATE_COOLDOWN_MS", 60000)
 }
 
+// Default for ZAI_API_KEY_MAX_CHARS (below).
+export const API_KEY_MAX_CHARS_DEFAULT = 512
+
+// ZAI_API_KEY_MAX_CHARS: the longest apiKey (in characters) a pool file may
+// carry; a longer key is refused at load as `too-long` (default 512).
+export function apiKeyMaxChars() {
+  return numericEnv("ZAI_API_KEY_MAX_CHARS", API_KEY_MAX_CHARS_DEFAULT)
+}
+
 // Evaluates every numeric knob once so an invalid value fails the plugin
 // load (setup) instead of surfacing mid-request. Throws the ConfigError of the
-// first invalid knob (quota wait max, quota poll, max retry attempts, cooldown).
+// first invalid knob (quota wait max, quota poll, max retry attempts, cooldown,
+// api key max chars).
 export function validateConfig() {
   quotaWaitMaxMs()
   quotaPollMs()
   maxRetryAttempts()
   cooldownMs()
+  apiKeyMaxChars()
 }
 
 // ZAI_MULTI_ACCOUNT_LOG: JSONL log destination; stderr when unset.
