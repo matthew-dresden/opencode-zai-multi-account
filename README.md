@@ -444,20 +444,25 @@ after the pool file changes fails with the `ConfigError`.
 ## Development
 
 ```sh
-npm test            # node --test over all suites (runs concurrently, wall time well under 60s)
+npm test            # node --test over all suites (runs concurrently)
 npm run lint        # node --check over every shipped source (same as CI)
 npm run check:tarball
 npm run check:license
 ```
 
-Zero runtime dependencies. Node >= 20.
+Zero runtime dependencies. Node >= 20. The test suite also needs `python3`,
+`git` and `bash` on `PATH` (the release-branch tests spawn them).
 
 ### Release flow
 
-1. A push to `main` triggers `.github/workflows/main-validation.yml`: the
-   `validate` job reruns the gates; the `release-pr` job calculates the next
-   version from conventional commits since the last `v*` tag, bumps
-   `package.json`, appends `CHANGELOG.md`, publishes the result to
+1. A push to `main` triggers `.github/workflows/main-validation.yml`. Its
+   `skip-check` job flags a commit whose message starts with `chore(release):`
+   (the release PR's own merge, see step 2); the `validate` and `release-pr`
+   jobs run only when that flag is not set, so they run for every other push.
+   The `validate` job reruns the gates; the `release-pr` job calculates the
+   next version from conventional commits since the last `v*` tag, bumps
+   `package.json`, inserts the new entry at the top of `CHANGELOG.md` (below
+   the title, newest first), publishes the result to
    `release/vX.Y.Z` with `ci/publish_release_branch.py`, and opens a
    `chore(release): vX.Y.Z` PR. Another push to `main` before that PR is merged
    recomputes the same version:
@@ -472,10 +477,14 @@ Zero runtime dependencies. Node >= 20.
    - The `Open release PR` step runs `gh pr list --state open` for
      `release/vX.Y.Z` into `main`: if any open PR is reported it creates no new
      one, otherwise it creates one, and a failing `gh pr list` fails the job.
-     A test executes the step's script with a stub `gh`; the query is limited
-     to open PRs, so a closed PR is not counted.
-2. Merging the release PR triggers `.github/workflows/tag-release.yml`, which
-   tags `vX.Y.Z` on the release commit and creates the GitHub Release.
+     A test executes the step's script with a stub `gh`; the query passes
+     `--state open`.
+2. Merging the release PR is itself a push to `main`, and its
+   `chore(release): vX.Y.Z` message makes `skip-check` skip `validate` and
+   `release-pr`. `.github/workflows/tag-release.yml` runs on every push to
+   `main` but acts only on such a `chore(release):` commit: it tags `vX.Y.Z`
+   (skipped if that tag already exists) and, when it created the tag, creates
+   the GitHub Release. Tags come only from this workflow, never by hand.
 
 Layout: `ci/` holds the release pipeline helpers (version calculation,
 changelog, PR-title and release-commit checks, release-branch publishing).
