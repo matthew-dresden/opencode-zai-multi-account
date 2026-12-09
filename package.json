@@ -1,6 +1,6 @@
 {
   "name": "@matthew-dresden/opencode-zai-multi-account",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "opencode v2 plugin: multi-provider Z.AI coding-plan key pools (zai-max-*) with rotation, cooldown, and quota hold-and-resume",
   "type": "module",
   "main": "index.js",
