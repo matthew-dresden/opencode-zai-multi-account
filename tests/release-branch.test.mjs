@@ -12,9 +12,9 @@
 // run over the workflows when ACTIONLINT_BIN points at one.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
@@ -38,11 +38,33 @@ const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 }
 
-/** Runs a command, throwing on spawn failure; returns { status, stdout, stderr }. */
-function run(cmd, args, cwd, env = gitEnv) {
-  const result = spawnSync(cmd, args, { cwd, env, encoding: "utf8" })
+/** Throws on spawn failure; returns { status, stdout, stderr }. */
+function outcome(result) {
   if (result.error) throw result.error
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+}
+
+/**
+ * Runs a literal-name tool ("git" or "python3", never a shell) with an argv array and no
+ * shell; throws on spawn failure.
+ */
+function run(cmd, args, cwd, env = gitEnv) {
+  return outcome(spawnSync(cmd, args, { cwd, env, encoding: "utf8" }))
+}
+
+/** Resolves an executable by walking PATH entries; no shell. Fails the test when absent. */
+function findOnPath(name) {
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    if (entry === "") continue
+    const candidate = join(entry, name)
+    try {
+      accessSync(candidate, constants.X_OK)
+      if (statSync(candidate).isFile()) return candidate
+    } catch {
+      continue
+    }
+  }
+  assert.fail(`${name} not found on PATH`)
 }
 
 /** Runs git and fails the test loudly on a non-zero exit; returns trimmed stdout. */
@@ -355,8 +377,7 @@ describe("publish_release_branch (real git, bare remote with denyNonFastForwards
     const shimDir = join(s.root, "shim")
     const log = join(s.root, "git-argv.log")
     writeRecordingStub(shimDir, "git", "GIT_SHIM_LOG", 'exec "$GIT_SHIM_REAL" "$@"')
-    const realGit = spawnSync("sh", ["-c", "command -v git"], { env: process.env, encoding: "utf8" }).stdout.trim()
-    assert.notEqual(realGit, "", "real git not found")
+    const realGit = findOnPath("git")
     const result = publish(s, [], s.outputPath, {
       PATH: `${shimDir}:${process.env.PATH ?? ""}`,
       GIT_SHIM_LOG: log,
@@ -506,16 +527,23 @@ describe("'Open release PR' step, executed with a stub gh", () => {
   afterEach(cleanupTempRoots)
 
   function runStep(env) {
-    const script = join(dir, "step.sh")
-    writeFileSync(script, stepScript("Open release PR", repository))
-    return run("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], dir, {
-      PATH: `${join(dir, "bin")}:${process.env.PATH ?? ""}`,
-      GH_STUB_LOG: log,
-      GH_TOKEN: "stub-token-not-a-secret",
-      FULL_TAG: TAG,
-      NEXT_VERSION: nextVersion,
-      ...env,
-    })
+    // Constant argv: the script text goes in on stdin and every value arrives via cwd/env,
+    // so no environment- or path-derived string is ever an argument of the shell.
+    return outcome(
+      spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-s"], {
+        input: stepScript("Open release PR", repository),
+        cwd: dir,
+        env: {
+          PATH: `${join(dir, "bin")}:${process.env.PATH ?? ""}`,
+          GH_STUB_LOG: log,
+          GH_TOKEN: "stub-token-not-a-secret",
+          FULL_TAG: TAG,
+          NEXT_VERSION: nextVersion,
+          ...env,
+        },
+        encoding: "utf8",
+      }),
+    )
   }
 
   const calls = (sub) => readArgvLog(log).filter((args) => args[0] === "pr" && args[1] === sub)
@@ -617,7 +645,7 @@ describe("workflow YAML safety", () => {
     skip: actionlintBin ? false : "ACTIONLINT_BIN is unset: the real actionlint was not run (CI runs it in the actionlint workflow)",
   }, () => {
     const files = workflowFiles.map((name) => join(workflowsDir, name))
-    const result = run(actionlintBin, ["-no-color", ...files], repoRoot, process.env)
+    const result = outcome(spawnSync(actionlintBin, ["-no-color", ...files], { cwd: repoRoot, env: process.env, encoding: "utf8" }))
     assert.equal(result.status, 0, `actionlint failed:\n${result.stdout}${result.stderr}`)
   })
 })
