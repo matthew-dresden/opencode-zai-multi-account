@@ -72,7 +72,8 @@ function getProbeDir() {
     created.push(probeDir);
   }
   return probeDir;
-}// A fresh runtime-generated generic-api-key-shaped value. gitleaks' rule drops
+}
+// A fresh runtime-generated generic-api-key-shaped value. gitleaks' rule drops
 // some random values (stopword substrings), so each candidate is probed with
 // gitleaks itself and regenerated until it is certain to be reported.
 function generateSecretValue() {
