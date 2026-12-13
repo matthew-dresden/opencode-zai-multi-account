@@ -1,17 +1,68 @@
 name: Automerge
 
+# Gated auto-merge enablement for non-Dependabot pull requests: the verdict
+# gate of the pull request template (a merge needs a registered verdict-marker
+# approval from an authorized actor plus green required checks, never green CI
+# alone) enforced at the arming point. Before auto-merge is enabled, the gate
+# (scripts/automerge-gate.mjs) fetches the pull request's comments, finds the
+# declared writer's latest marker comment, and verifies it carries the marker
+# string AND the pull request's CURRENT head sha; absence or a stale head is
+# one typed refusal line and no merge - and an already-armed auto-merge is
+# disarmed, so a superseded verdict can never complete a merge (the process
+# finding recorded on AzDO #2982: the automerge merged a pull request acting
+# on a verdict recorded against a superseded head).
+#
+# The registry is declared by the repository owner outside this repository's
+# files: the registered marker string is VERDICT-PANEL: APPROVED (the marker
+# body must also carry the full 40-hex head sha it attests), and the declared
+# writer is the RELEASE_JUDGE_BOT_LOGIN repository variable. Fail-closed: an
+# undeclared writer is an empty writer, and an empty writer refuses every
+# arming. Check-greenness at merge time stays with branch protection's
+# required checks (and the release kit's verdict-gate check, AzDO #2979); this
+# gate does not re-verify checks. Every merge command in this file carries
+# --auto; a bare merge could fire on a red pull request and is forbidden.
+#
+# Triggers: pull_request keeps its original types, and issue_comment
+# (created, edited) re-runs the gate when a comment lands - the verdict
+# marker IS a comment, so arming waits for the verdict without a new push,
+# and issue_comment runs the default branch's copy of this workflow, which a
+# pull request cannot weaken. A pull_request event runs the pull request's
+# own merge-ref copy of this workflow and its gate script: that residual is
+# the enforcement division of labor - what a pull request can never rewrite
+# is branch protection (the required checks, including the verdict-gate check
+# once the owner arms it) and CODEOWNERS review of .github/. The checkout
+# adds no new pull-request-controlled surface: pull_request events already
+# execute this workflow file from the same merge ref, the checkout persists
+# no credentials, and the workflow never reads comment text - the gate module
+# fetches the comments through the API itself.
+#
+# Draft and Dependabot pull requests stay out (the dependabot plane has its
+# own workflow; one implementation per plane). Draft or closed pull requests
+# are a logged no-op, not a refusal: they cannot merge, so there is nothing
+# to arm or disarm.
+
 on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created, edited]
 
 permissions:
   contents: read
 
+concurrency:
+  group: automerge-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
 jobs:
   enable-automerge:
     if: >-
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.user.login != 'dependabot[bot]'
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.user.login != 'dependabot[bot]') ||
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        github.event.issue.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
     steps:
       - name: Generate GitHub App token
@@ -21,23 +72,71 @@ jobs:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 
-      - name: Check auto-merge state
+      - name: Check pull-request state and auto-merge state
         id: state
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          enabled="$(gh pr view '${{ github.event.pull_request.number }}'
-          --repo '${{ github.repository }}' --json autoMergeRequest
-          --jq '.autoMergeRequest != null')";
-          echo "already_enabled=${enabled}" >> "${GITHUB_OUTPUT}"
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          state_json="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state,isDraft,autoMergeRequest,id)"
+          eligible="$(printf '%s' "$state_json" | jq -r '(.state == "OPEN") and (.isDraft == false)')"
+          already_enabled="$(printf '%s' "$state_json" | jq -r '(.autoMergeRequest != null)')"
+          pr_node_id="$(printf '%s' "$state_json" | jq -r '.id')"
+          {
+            echo "eligible=${eligible}"
+            echo "already_enabled=${already_enabled}"
+            echo "pr_node_id=${pr_node_id}"
+          } >> "${GITHUB_OUTPUT}"
+          if [ "${eligible}" != "true" ]; then
+            echo "automerge-gate: the pull request is a draft or not open; nothing to arm"
+          fi
+
+      - name: Check out the gate script
+        if: steps.state.outputs.eligible == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verdict gate (registered marker + current head)
+        id: gate
+        if: steps.state.outputs.eligible == 'true'
+        shell: bash
+        env:
+          AMG_REPO: ${{ github.repository }}
+          AMG_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          AMG_MARKER: "VERDICT-PANEL: APPROVED"
+          AMG_WRITER: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
+          AMG_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: node scripts/automerge-gate.mjs
 
       - name: Enable auto-merge (squash)
-        if: steps.state.outputs.already_enabled == 'false'
+        if: >-
+          steps.state.outputs.eligible == 'true' &&
+          steps.gate.outputs.gate == 'pass' &&
+          steps.state.outputs.already_enabled == 'false'
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          gh pr merge --auto --squash
-          --repo '${{ github.repository }}'
-          '${{ github.event.pull_request.number }}'
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr merge --auto --squash --repo "$REPO" "$PR_NUMBER"
+
+      - name: Disarm auto-merge (refused verdict on an armed pull request)
+        if: >-
+          failure() &&
+          steps.state.outputs.eligible == 'true' &&
+          steps.state.outputs.already_enabled == 'true' &&
+          steps.state.outputs.pr_node_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NODE_ID: ${{ steps.state.outputs.pr_node_id }}
+        run: |
+          set -euo pipefail
+          gh api graphql -f query=@- -f id="$PR_NODE_ID" <<'MUTATION'
+          mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}
+          MUTATION
+          echo "automerge-gate: auto-merge disarmed; the refused verdict no longer holds on this head"
