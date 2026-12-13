@@ -3,10 +3,12 @@
 // verdict marker comment on the pull request, authored by the ONE declared
 // writer, attests the pull request's CURRENT head sha. Green CI alone never
 // arms a merge. On absence or a stale head the gate refuses with one typed
-// line and exits 1; the workflow then disarms an armed auto-merge, so a
-// superseded verdict can never complete a merge - the process finding
-// recorded on AzDO #2982 (an automerge completed a merge acting on a verdict
-// recorded against a superseded head).
+// line and exits 1; the workflow then disarms an armed auto-merge - a
+// refused verdict no longer keeps the merge armed, and the durable
+// merge-time backstop is branch protection's required verdict-gate check
+// once armed. The process finding this fixes is recorded on AzDO #2982 (an
+// automerge completed a merge acting on a verdict recorded against a
+// superseded head).
 //
 // The marker contract (what the declared writer posts): a comment whose body
 // contains the registered marker string and the full 40-hex head sha the

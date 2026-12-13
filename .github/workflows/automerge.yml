@@ -8,9 +8,11 @@ name: Automerge
 # declared writer's latest marker comment, and verifies it carries the marker
 # string AND the pull request's CURRENT head sha; absence or a stale head is
 # one typed refusal line and no merge - and an already-armed auto-merge is
-# disarmed, so a superseded verdict can never complete a merge (the process
-# finding recorded on AzDO #2982: the automerge merged a pull request acting
-# on a verdict recorded against a superseded head).
+# disarmed: a refused verdict no longer keeps the merge armed, and the
+# durable merge-time backstop is branch protection's required verdict-gate
+# check once the owner arms it. The process finding this fixes is recorded on
+# AzDO #2982: the automerge merged a pull request acting on a verdict
+# recorded against a superseded head.
 #
 # The registry is declared by the repository owner outside this repository's
 # files: the registered marker string is VERDICT-PANEL: APPROVED (the marker

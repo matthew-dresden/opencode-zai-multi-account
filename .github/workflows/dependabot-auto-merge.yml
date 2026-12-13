@@ -8,15 +8,18 @@ name: Dependabot Auto-merge
 # startup_failure (this workflow startup-failed on every non-Dependabot pull
 # request since then - the AzDO #2982 follow-up). Dependabot's own
 # pull_request runs are GitHub's documented pattern for Dependabot automation.
-# The run stays a no-op unless the actor is dependabot[bot] or the head branch
-# matches dependabot/**, so normal pull requests never arm here. On a
-# Dependabot-triggered pull_request run the GITHUB_TOKEN is read-only by
-# default; the permissions block below raises it, the documented resolution.
-# Pwn requests are out of scope by construction: this workflow performs no
-# checkout and only calls the gh API. Draft pull requests are refused:
-# auto-merge never arms on a draft. Every merge command in this file carries
-# --auto (squash); a bare merge could fire on a red pull request and is
-# forbidden.
+# The run stays a no-op unless the pull request's AUTHOR is dependabot[bot]:
+# the author identity is unforgeable, it covers every genuine Dependabot pull
+# request on all four activity types (the author never changes, including on
+# reopened/ready_for_review and on a human's extra push to the branch), and a
+# head-branch-name clause would be forgeable by naming any branch
+# dependabot/**. On a Dependabot-triggered pull_request run the GITHUB_TOKEN
+# is read-only by default; the permissions block below raises it, the
+# documented resolution. Pwn requests are out of scope by construction: this
+# workflow performs no checkout and only calls the gh API. Draft pull
+# requests are refused: auto-merge never arms on a draft. Every merge command
+# in this file carries --auto (squash); a bare merge could fire on a red pull
+# request and is forbidden.
 
 on:
   pull_request:
@@ -29,9 +32,8 @@ permissions:
 jobs:
   dependabot-auto-merge:
     if: >-
-      github.event.pull_request.draft == false &&
-      (github.actor == 'dependabot[bot]' ||
-        startsWith(github.event.pull_request.head.ref, 'dependabot/'))
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
       - name: Check auto-merge state

@@ -380,10 +380,10 @@ describe("the Dependabot Auto-merge workflow rides pull_request behind the depen
     assert.match(code(), /^ {2}pull_request:\n {4}types: \[opened, reopened, ready_for_review, synchronize\]$/m)
   })
 
-  test("is a no-op unless the actor is dependabot[bot] or the branch matches dependabot/**", () => {
+  test("is a no-op unless the pull request's author is dependabot[bot] (unforgeable author identity)", () => {
     const text = code()
-    assert.match(text, /github\.actor == 'dependabot\[bot\]'/)
-    assert.match(text, /startsWith\(github\.event\.pull_request\.head\.ref, 'dependabot\/'\)/)
+    assert.match(text, /github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'/)
+    assert.doesNotMatch(text, /startsWith\(github\.event\.pull_request\.head\.ref/, "a head-branch-name clause is forgeable by naming any branch dependabot/**")
   })
 
   test("still refuses drafts", () => {
