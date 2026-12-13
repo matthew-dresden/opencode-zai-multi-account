@@ -40,8 +40,9 @@ name: Automerge
 #
 # Draft and Dependabot pull requests stay out (the dependabot plane has its
 # own workflow; one implementation per plane). Draft or closed pull requests
-# are a logged no-op, not a refusal: they cannot merge, so there is nothing
-# to arm or disarm.
+# are a no-op, not a refusal: they cannot merge, so there is nothing to arm
+# or disarm (the job gate skips them on pull_request; the state step logs
+# the line on the issue_comment path).
 
 on:
   pull_request:
