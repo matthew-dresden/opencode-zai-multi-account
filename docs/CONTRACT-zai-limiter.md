@@ -13,7 +13,14 @@ document is read, validated, and enforced at runtime.
 
 - **Producer (the estate)** renders and delivers the zai plugin's limits
   document (`zai-limits.json`). It owns the grammar; its parser
-  (`parseZaiLimitsDocument`) is the grammar of record.
+  (`parseZaiLimitsDocument`) is the grammar of record. The delivered
+  document carries PROVIDER-scope caps; the estate's finer per-model
+  ratified defaults (glm-5.3: 40, glm-5.3-flash: 50, glm-5.4: 30, AzDO
+  #2984) render estate-side into the agents' fan-out rules, not into this
+  document. The chain is verified end to end by the consumer's
+  ratified-defaults and acquire-storm tests (AzDO #2984): the rendered
+  caps arrive intact, and a parallel storm never exceeds the delivered
+  cap.
 - **Consumer (this plugin)** reads the document and enforces it at runtime.
   The plugin never writes the document and never edits declared caps.
 

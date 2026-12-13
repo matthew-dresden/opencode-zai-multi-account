@@ -209,6 +209,18 @@ document rendered by the configuration estate. The split of responsibility:
 #3061); **this plugin reads and enforces** it at runtime (the consumer half,
 AzDO #3062). The plugin never writes it.
 
+The chain is verified end to end (AzDO #2984). The estate resolves the
+ratified per-model defaults (glm-5.3: 40, glm-5.3-flash: 50, glm-5.4: 30)
+into the agents' fan-out rules at provider_model scope, and renders the
+PROVIDER-scope caps into the delivered document - for the two estate zai
+providers, exactly `zai-max-brim_1` and `zai-max-brim_2` at 40 each. This
+plugin enforces exactly those delivered caps under parallel load: the
+integration tests prove a parallel acquire storm admits exactly the cap,
+queues the overflow FIFO, hands slots over on release, and exhausts
+past-budget waiters without ever bypassing the cap (`tests/unit-limits.test.mjs`,
+the ratified-defaults and acquire-storm tests, deterministic mocked clock,
+no sleeps).
+
 ### The grammar
 
 The document is JSON with a closed top level - exactly `version` and

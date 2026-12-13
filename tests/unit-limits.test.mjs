@@ -860,3 +860,155 @@ for (const capCase of UNDEFINED_CAP_CASES) {
     })
   }
 }
+
+// --- AzDO #2984 phase 2: the estate chain verification (the ratified #224
+// surface through the plugin limiter) ---
+
+// The ratified estate surface (AzDO #224, estate repo at 9e4de955): the
+// per-model defaults (glm-5.3: 40, glm-5.3-flash: 50, glm-5.4: 30) resolve at
+// provider_model scope in the generator's fan-out render, while the limits
+// document the estate render DELIVERS to this plugin carries the
+// PROVIDER-scope caps - for the two estate zai providers, exactly this
+// document (config/lib/settings/limits-render.mjs over defaults.json's
+// provider entries; the estate pins the same bytes in
+// tests/settings-limits-render.test.mjs). The chain test: the rendered bytes
+// load; the caps arrive intact; a provider the estate does not render stays
+// uncapped.
+test("the estate-rendered document for the ratified #224 defaults loads: both estate providers arrive intact, an unlisted provider is uncapped", async () => {
+  const path = join(work, "limits-chain-ratified.json")
+  writeLimits(path, `${JSON.stringify({
+    version: 1,
+    providers: {
+      "zai-max-brim_1": { max_concurrent_requests: 40 },
+      "zai-max-brim_2": { max_concurrent_requests: 40 },
+    },
+  }, null, 2)}\n`)
+  await withEnv({ ZAI_LIMITS_FILE: path }, async () => {
+    assert.equal(capFor("zai-max-brim_1"), 40, "the ratified brim_1 provider cap arrives intact")
+    assert.equal(capFor("zai-max-brim_2"), 40, "the ratified brim_2 provider cap arrives intact")
+    assert.equal(capFor("zai-max-unlisted"), undefined, "a provider the estate does not render is uncapped")
+  })
+})
+
+test("ProviderLimiter: a parallel acquire storm never exceeds the cap - exactly the cap admitted, the overflow queues, releases hand over FIFO (deterministic clock, no sleeps)", async (t) => {
+  const path = join(work, "limits-lim-storm.json")
+  writeLimits(path, JSON.stringify({ version: 1, providers: { "zai-max-storm": { max_concurrent_requests: 3 } } }))
+  await withEnv({ ZAI_LIMITS_FILE: path, ZAI_QUOTA_WAIT_MAX_MS: "5000" }, async () => {
+    const limiter = new ProviderLimiter()
+    // The mocked clock starts at a fixed epoch: the waiters' deadline timers
+    // fire only when the test ticks past the budget, so the storm below is
+    // fully deterministic (no sleeps, no wall clock). The acquire promises
+    // are captured, never awaited en masse: a queued acquire's promise stays
+    // pending until a handover or the deadline, so awaiting it here would
+    // deadlock the test against the mocked clock. Settlement is observed
+    // through side-effect markers instead - index i resolves to i when
+    // admitted/resumed, to -(i+1) when exhausted.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2000000 })
+    const acquires = Array.from({ length: 10 }, () => limiter.acquire("zai-max-storm"))
+    const settledOrder = []
+    acquires.forEach((p, i) => p.then(() => settledOrder.push(i), () => settledOrder.push(-(i + 1))))
+    await settleTurns()
+
+    // Phase 1: exactly the cap is admitted; the overflow queues and nothing
+    // rejects before the budget expires.
+    assert.deepEqual(settledOrder, [0, 1, 2], "exactly the cap (the first three acquires) admitted under the parallel storm")
+    assert.equal(limiter.inFlight.get("zai-max-storm"), 3, "inFlight never exceeds the cap under parallel load")
+    assert.equal(limiter.queues.get("zai-max-storm")?.length, 7, "the storm overflow queues in submission order")
+    const holds = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-storm")
+    assert.equal(holds.length, 7, "every queued acquire logs exactly one hold")
+    assert.ok(holds.every((l) => l.cap === 3 && l.inFlight <= 3), "every hold observes the cap and inFlight within it")
+
+    // Phase 2: three releases hand over to the FIFO head - the resumed
+    // waiters are exactly acquires 3, 4, 5 in submission order, and
+    // inFlight stays at the cap through each handover.
+    for (let i = 0; i < 3; i++) {
+      limiter.release("zai-max-storm")
+      await settleTurns()
+      assert.equal(limiter.inFlight.get("zai-max-storm"), 3, "a handover keeps inFlight at the cap")
+    }
+    assert.deepEqual(settledOrder, [0, 1, 2, 3, 4, 5], "handovers resume the queued waiters strictly FIFO")
+
+    // Phase 3: the clock ticks past the budget - the four still-queued
+    // waiters exhaust: rejected with the attributed error, never bypassing
+    // the cap, and the exhaustion never frees a counted slot.
+    t.mock.timers.tick(5000)
+    await settleTurns()
+    assert.deepEqual(settledOrder, [0, 1, 2, 3, 4, 5, -7, -8, -9, -10], "the remaining queued waiters exhaust at the deadline")
+    assert.equal(limiter.inFlight.get("zai-max-storm"), 3, "the exhaustion never frees a counted slot")
+    const exhausted = readLog().filter((l) => l.event === "limiter_exhausted" && l.providerID === "zai-max-storm")
+    assert.equal(exhausted.length, 4, "every exhausted waiter logs its exhaustion")
+    assert.ok(exhausted.every((l) => l.cap === 3 && l.waited === 5000), "exhaustion names the cap and the full budget")
+    const resumed = readLog().filter((l) => l.event === "limiter_resume" && l.providerID === "zai-max-storm")
+    assert.equal(resumed.length, 3, "exactly three waiters resumed by handover")
+  })
+})
+
+test("ProviderLimiter: the ratified #224 caps hold under a two-provider parallel storm - each provider admits exactly its own cap, independently", async (t) => {
+  const path = join(work, "limits-chain-storm.json")
+  writeLimits(path, `${JSON.stringify({
+    version: 1,
+    providers: {
+      "zai-max-brim_1": { max_concurrent_requests: 40 },
+      "zai-max-brim_2": { max_concurrent_requests: 40 },
+    },
+  }, null, 2)}\n`)
+  await withEnv({ ZAI_LIMITS_FILE: path, ZAI_QUOTA_WAIT_MAX_MS: "5000" }, async () => {
+    const limiter = new ProviderLimiter()
+    // The estate-rendered document for the ratified #224 defaults (both
+    // estate providers at their provider-scope cap of 40) under an
+    // interleaved parallel storm: 45 acquires per provider, submitted in
+    // alternation. Same capture-not-await pattern as the single-provider
+    // storm - a queued gate awaited here would deadlock against the mocked
+    // clock.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 3000000 })
+    const storm1 = []
+    const storm2 = []
+    for (let i = 0; i < 45; i++) {
+      storm1.push(limiter.acquire("zai-max-brim_1"))
+      storm2.push(limiter.acquire("zai-max-brim_2"))
+    }
+    let admitted1 = 0
+    let admitted2 = 0
+    let exhausted1 = 0
+    let exhausted2 = 0
+    storm1.forEach((p) => p.then(() => { admitted1 += 1 }, () => { exhausted1 += 1 }))
+    storm2.forEach((p) => p.then(() => { admitted2 += 1 }, () => { exhausted2 += 1 }))
+    await settleTurns()
+
+    // Phase 1: each provider admits exactly its own ratified cap; both
+    // overflows queue; nothing rejects before the budget expires.
+    assert.equal(admitted1, 40, "brim_1 admits exactly its ratified cap under the storm")
+    assert.equal(admitted2, 40, "brim_2 admits exactly its ratified cap under the storm, independently")
+    assert.equal(exhausted1 + exhausted2, 0, "nothing rejects before the budget expires")
+    assert.equal(limiter.inFlight.get("zai-max-brim_1"), 40, "brim_1 inFlight at the cap")
+    assert.equal(limiter.inFlight.get("zai-max-brim_2"), 40, "brim_2 inFlight at the cap")
+    const holds1 = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-brim_1")
+    const holds2 = readLog().filter((l) => l.event === "limiter_hold" && l.providerID === "zai-max-brim_2")
+    assert.equal(holds1.length, 5, "brim_1 queues its overflow")
+    assert.equal(holds2.length, 5, "brim_2 queues its overflow")
+    assert.ok(holds1.every((l) => l.cap === 40 && l.inFlight <= 40), "brim_1 holds observe the cap")
+    assert.ok(holds2.every((l) => l.cap === 40 && l.inFlight <= 40), "brim_2 holds observe the cap")
+
+    // Phase 2: releasing brim_1's slots admits brim_1's waiters and touches
+    // brim_2 not at all (provider independence under load).
+    for (let i = 0; i < 5; i++) {
+      limiter.release("zai-max-brim_1")
+      await settleTurns()
+    }
+    assert.equal(admitted1, 45, "brim_1's five releases resume all five of its queued waiters")
+    assert.equal(admitted2, 40, "brim_1's releases never move brim_2's admissions")
+    assert.equal(exhausted1 + exhausted2, 0, "no waiter exhausts while releases keep arriving")
+    assert.equal(limiter.inFlight.get("zai-max-brim_1"), 40, "brim_1 handovers keep inFlight at the cap")
+    assert.equal(limiter.inFlight.get("zai-max-brim_2"), 40, "brim_2 inFlight untouched")
+
+    // Phase 3: the clock ticks past the budget - brim_2's five still-queued
+    // waiters exhaust (never bypassing their provider's cap); brim_1 has
+    // nobody left in queue.
+    t.mock.timers.tick(5000)
+    await settleTurns()
+    assert.equal(exhausted2, 5, "brim_2's queued overflow exhausts at the deadline")
+    assert.equal(exhausted1, 0, "brim_1 has no waiter left to exhaust")
+    assert.equal(limiter.inFlight.get("zai-max-brim_1"), 40, "the exhaustion never frees a counted slot (brim_1)")
+    assert.equal(limiter.inFlight.get("zai-max-brim_2"), 40, "the exhaustion never frees a counted slot (brim_2)")
+  })
+})
