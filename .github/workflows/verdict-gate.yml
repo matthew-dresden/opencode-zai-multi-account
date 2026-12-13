@@ -1,0 +1,52 @@
+# The release kit's verdict gate (matthew-dresden/opencode-release-kit): the
+# dual-gate merge discipline as a check on every pull request. A registered
+# verdict-marker comment on the pull request, authored by the one declared
+# writer (the repository variable RELEASE_JUDGE_BOT_LOGIN), must attest this
+# pull request's current head sha, and every required check of that head must
+# have concluded success. Green CI alone never passes the gate; every
+# violation is one typed refusal line naming the gate component and the
+# remediation.
+#
+# Fail-closed: until the owner declares RELEASE_JUDGE_BOT_LOGIN and the judge
+# panel posts a verdict attesting the current head, this check reports a typed
+# refusal - a missing verdict is never a pass.
+#
+# required-checks mirrors the branch-protection checks that run on every pull
+# request head. version-immutability is not re-listed here: branch protection
+# enforces it on every pull request where it runs, and it is skipped by design
+# for release-bot PRs, so no verdict could ever attest it there. The verdict
+# itself covers a release-bot head like any other.
+#
+# The gate joins the automerge flow through branch protection: the Automerge workflow enables auto-merge, and GitHub's auto-merge waits for every required check - so once the owner
+# marks `verdict-gate` required, no pull request merges without a verdict
+# attesting its current head. Until then the check is advisory.
+#
+# Pinned to kit main e565a65e76bc96b3fc68c0f65811465d692a073b (AzDO #2979);
+# bump the pin when the kit's main moves.
+name: Verdict Gate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: verdict-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verdict-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verdict gate (registered verdict marker + required checks)
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@e565a65e76bc96b3fc68c0f65811465d692a073b # kit main @ e565a65 (AzDO #2979)
+        with:
+          repo: ${{ github.repository }}
+          pr-number: ${{ github.event.pull_request.number }}
+          marker: "VERDICT-PANEL: APPROVED"
+          writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
+          required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"
+          token: ${{ secrets.GITHUB_TOKEN }}
