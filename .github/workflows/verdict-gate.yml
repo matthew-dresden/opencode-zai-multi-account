@@ -11,11 +11,27 @@
 # panel posts a verdict attesting the current head, this check reports a typed
 # refusal - a missing verdict is never a pass.
 #
-# required-checks mirrors the branch-protection checks that run on every pull
-# request head. version-immutability is not re-listed here: branch protection
-# enforces it on every pull request where it runs, and it is skipped by design
-# for release-bot PRs, so no verdict could ever attest it there. The verdict
-# itself covers a release-bot head like any other.
+# Triggers: pull_request_target gates every push to a pull request, and
+# issue_comment (created, edited) re-runs the gate when a comment lands - the
+# verdict marker IS a comment, so the gate turns green the moment the panel's
+# verdict arrives, without a new push. pull_request_target is deliberate: the
+# workflow file that executes always comes from this repository's default
+# branch, so a pull request can never weaken or replace its own gate. It is
+# safe here because the job checks out no code and runs no script - the only
+# executed code is the SHA-pinned composite from the release kit, the token is
+# the declared read-only GITHUB_TOKEN, and the inputs are workflow constants
+# and the event's pull-request number. Only pull-request comments re-run the
+# gate (the job's if guards that), and the workflow never reads the comment
+# text itself: the gate module fetches the comments through the API itself.
+#
+# required-checks mirrors the branch-protection required
+# contexts that produce a check run on every pull-request head, minus
+# version-immutability: branch protection enforces it on every pull request
+# where it runs, and it is skipped by design for release-bot PRs, so no
+# verdict could ever attest it there. The
+# automerge enablement checks are not branch-protection required and are not
+# listed. The gate runs with no job-level conditions of its own: the verdict
+# covers a release-bot head like any other.
 #
 # The gate joins the automerge flow through branch protection: the Automerge workflow enables auto-merge, and GitHub's auto-merge waits for every required check - so once the owner
 # marks `verdict-gate` required, no pull request merges without a verdict
@@ -26,7 +42,9 @@
 name: Verdict Gate
 
 on:
-  pull_request:
+  pull_request_target:
+  issue_comment:
+    types: [created, edited]
 
 permissions:
   contents: read
@@ -34,18 +52,20 @@ permissions:
   checks: read
 
 concurrency:
-  group: verdict-gate-${{ github.event.pull_request.number }}
+  group: verdict-gate-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: true
 
 jobs:
   verdict-gate:
+    if: ${{ github.event_name == 'pull_request_target' || github.event.issue.pull_request != null }}
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - name: Verdict gate (registered verdict marker + required checks)
         uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@e565a65e76bc96b3fc68c0f65811465d692a073b # kit main @ e565a65 (AzDO #2979)
         with:
           repo: ${{ github.repository }}
-          pr-number: ${{ github.event.pull_request.number }}
+          pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
           marker: "VERDICT-PANEL: APPROVED"
           writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
           required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"

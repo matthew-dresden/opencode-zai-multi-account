@@ -44,6 +44,7 @@ const reportedChecks = [
   "version-immutability",
   "gitleaks full-history scan",
   "actionlint",
+  "verdict-gate",
 ]
 
 /** SHA-256 of the pinned actionlint v1.7.12 linux_amd64 release tarball. */
@@ -286,7 +287,7 @@ describe("every reported check name exists in a workflow", () => {
   const workflowDir = join(repoRoot, ".github/workflows")
   const jobNames = () => {
     const names = new Set()
-    for (const file of ["ci.yml", "security.yml", "actionlint.yml"]) {
+    for (const file of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
       const text = readFileSync(join(workflowDir, file), "utf8")
       for (const line of topLevelBlock(text, "jobs")) {
         const job = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line)
