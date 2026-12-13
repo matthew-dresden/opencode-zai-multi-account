@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.3] - 2026-12-13
+
+### Maintenance
+
+- the #224 estate chain verifies end to end - the ratified caps arrive intact, the storm never exceeds the cap (AzDO #2984) (#23)
+
 ## [2.1.2] - 2026-12-09
 
 ### Fixed
