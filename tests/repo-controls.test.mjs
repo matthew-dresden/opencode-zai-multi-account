@@ -44,6 +44,7 @@ const reportedChecks = [
   "version-immutability",
   "gitleaks full-history scan",
   "actionlint",
+  "verdict-gate",
 ]
 
 /** SHA-256 of the pinned actionlint v1.7.12 linux_amd64 release tarball. */
@@ -286,7 +287,7 @@ describe("every reported check name exists in a workflow", () => {
   const workflowDir = join(repoRoot, ".github/workflows")
   const jobNames = () => {
     const names = new Set()
-    for (const file of ["ci.yml", "security.yml", "actionlint.yml"]) {
+    for (const file of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
       const text = readFileSync(join(workflowDir, file), "utf8")
       for (const line of topLevelBlock(text, "jobs")) {
         const job = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line)
@@ -484,5 +485,25 @@ describe("main-validation installs the pinned, checksum-verified gitleaks before
     for (const { index, step } of packers) {
       assert.ok(installAt < index, `gitleaks install must precede: ${step.split("\n")[0]}`)
     }
+  })
+})
+
+describe("the verdict gate's required-checks input mirrors the reported checks", () => {
+  test("the gate requires exactly the reported checks minus the documented exclusions", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    const match = /^ *required-checks: "([^"]+)"/m.exec(text)
+    assert.ok(match, "verdict-gate.yml carries a quoted required-checks input")
+    const gate = match[1].split(",").map((name) => name.trim()).filter((name) => name !== "")
+    // The gate cannot attest itself (its own run is in flight while it runs);
+    // version-immutability is skipped by design for release-bot PRs, so no
+    // verdict could attest it there.
+    const exclusions = new Set(["version-immutability", "verdict-gate"])
+    const expected = reportedChecks.filter((check) => !exclusions.has(check)).sort()
+    assert.deepEqual([...gate].sort(), expected)
+  })
+
+  test("comment re-runs stay guarded to pull-request comments", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    assert.ok(text.includes("github.event.issue.pull_request != null"), "the issue_comment guard must stay in the job's if")
   })
 })
