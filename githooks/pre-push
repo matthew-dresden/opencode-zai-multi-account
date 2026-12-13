@@ -2,23 +2,33 @@
 # House rule: no secret-shaped material (real, test, or synthetic) in code or
 # history, ever. Real credentials come from AWS SSM at runtime. Test crypto
 # material is generated at runtime.
+#
+# AzDO 2982 (owner approved 2026-12-08): the pre-push scan is scoped to the
+# commits the push transfers, with --redact, via scripts/security/
+# scan-push-range.sh. Unrelated tags and branches that are not ancestors of a
+# pushed tip no longer block a push; a commit in the pushed ancestry is
+# scanned even if a local tag carries it. The full-history scan still runs in
+# CI (.github/workflows/security.yml), so a missing local hook cannot skip
+# the gate.
+#
+# Located relative to this hook so it works from any cwd or worktree.
 set -e
 
-if ! command -v gitleaks >/dev/null 2>&1; then
-  echo "gitleaks is not on PATH. Install it (e.g. 'brew install gitleaks'), then retry." >&2
-  exit 1
-fi
+hook_dir="$(cd "$(dirname "$0")" && pwd)"
 
-if ! gitleaks detect --redact -v; then
+if ! sh "$hook_dir/../scripts/security/scan-push-range.sh"; then
   cat >&2 <<'MSG'
 
-SECRET-SHAPED MATERIAL FOUND IN REPO HISTORY: PUSH BLOCKED.
+SECRET-SHAPED MATERIAL FOUND IN THE PUSHED RANGE (OR THE SCAN COULD NOT RUN): PUSH BLOCKED.
 Remediation:
-  - Purge the material from history (git filter-repo) and force-push rewritten
-    refs; see scripts/security/README.md.
-  - Never reintroduce keys, tokens, or credentials, real, test, or synthetic.
-    Use AWS SSM at runtime for real credentials and runtime generation for
-    test crypto material.
+  - A new finding must be removed from the change. Never reintroduce keys,
+    tokens, or credentials, real, test, or synthetic. Use AWS SSM at runtime
+    for real credentials and runtime generation for test crypto material.
+  - The full history of every ref is still scanned by CI
+    (.github/workflows/security.yml) on the next branch or PR run; a finding
+    outside this push's range is caught there.
+  - Purging history (git filter-repo) is only for real secrets, and only as
+    an owner decision. See scripts/security/README.md.
 MSG
   exit 1
 fi
