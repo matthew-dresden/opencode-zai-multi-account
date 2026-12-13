@@ -487,3 +487,23 @@ describe("main-validation installs the pinned, checksum-verified gitleaks before
     }
   })
 })
+
+describe("the verdict gate's required-checks input mirrors the reported checks", () => {
+  test("the gate requires exactly the reported checks minus the documented exclusions", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    const match = /^ *required-checks: "([^"]+)"/m.exec(text)
+    assert.ok(match, "verdict-gate.yml carries a quoted required-checks input")
+    const gate = match[1].split(",").map((name) => name.trim()).filter((name) => name !== "")
+    // The gate cannot attest itself (its own run is in flight while it runs);
+    // version-immutability is skipped by design for release-bot PRs, so no
+    // verdict could attest it there.
+    const exclusions = new Set(["version-immutability", "verdict-gate"])
+    const expected = reportedChecks.filter((check) => !exclusions.has(check)).sort()
+    assert.deepEqual([...gate].sort(), expected)
+  })
+
+  test("comment re-runs stay guarded to pull-request comments", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    assert.ok(text.includes("github.event.issue.pull_request != null"), "the issue_comment guard must stay in the job's if")
+  })
+})
