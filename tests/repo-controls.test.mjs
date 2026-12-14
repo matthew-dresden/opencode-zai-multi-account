@@ -506,4 +506,28 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
     assert.ok(text.includes("github.event.issue.pull_request != null"), "the issue_comment guard must stay in the job's if")
   })
+
+  test("rides pull_request with the push types; the platform-blocked pull_request_target is gone", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    const onLines = topLevelBlock(text, "on")
+    assert.match(onLines.join("\n"), /^ {2}pull_request:\n {4}types: \[opened, synchronize, reopened\]$/m, "the pull_request trigger with push types is missing")
+    assert.match(onLines.join("\n"), /^ {2}issue_comment:\n {4}types: \[created, edited\]$/m, "the guarded issue_comment re-run trigger is missing")
+    assert.doesNotMatch(code(onLines).join("\n"), /pull_request_target/, "pull_request_target is platform-blocked and must not be a live trigger")
+    assert.match(text, /github\.event_name == 'pull_request' \|\| github\.event\.issue\.pull_request != null/, "the job's event-name guard must match the pull_request trigger")
+  })
+
+  test("the gate job grants exactly the composite's API reads, declared at the job level", () => {
+    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    assert.doesNotMatch(text, /^permissions:/m, "permissions must be declared once, on the job, not at the workflow level")
+    const lines = text.split("\n")
+    const start = lines.findIndex((line) => /^ {4}permissions:\s*$/.test(line))
+    assert.notEqual(start, -1, "the job-level permissions block is missing")
+    const end = lines.findIndex((line, index) => index > start && line.trim() !== "" && !/^ {6}/.test(line))
+    const block = code(lines.slice(start, end === -1 ? undefined : end)).map((line) => line.trim())
+    assert.deepEqual(
+      block,
+      ["permissions:", "contents: read", "pull-requests: read", "checks: read"],
+      "the job must grant exactly contents: read, pull-requests: read, checks: read - no fourth permission, nothing removed",
+    )
+  })
 })
