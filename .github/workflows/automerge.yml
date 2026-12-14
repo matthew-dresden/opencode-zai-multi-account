@@ -139,7 +139,11 @@ jobs:
           PR_NODE_ID: ${{ steps.state.outputs.pr_node_id }}
         run: |
           set -euo pipefail
-          gh api graphql -f query=@- -f id="$PR_NODE_ID" <<'MUTATION'
+          # gh's -f/--raw-field passes values verbatim; only the typed
+          # -F/--field expands @- (stdin), so the heredoc mutation must ride
+          # -F or the API receives the literal "@-" and answers with a parse
+          # error while the pull request stays armed.
+          gh api graphql -F query=@- -f id="$PR_NODE_ID" <<'MUTATION'
           mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}
           MUTATION
           echo "automerge-gate: auto-merge disarmed; the refused verdict no longer holds on this head"
