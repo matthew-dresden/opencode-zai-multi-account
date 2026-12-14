@@ -47,8 +47,14 @@ describe("the Mutation Report workflow caller (the kit's mutation report, SHA-pi
 
   it("grants the job contents: read - exactly what the called workflow's job requests", () => {
     assert.match(caller, /^jobs:\n  mutation-report:\n    uses: /m)
-    assert.match(caller, /^    permissions:\n      contents: read$/m)
-    assert.ok(!/write:/.test(caller), "no write scope may be granted to the caller job")
+    const permissionsBlock = caller.match(/^jobs:\n  mutation-report:\n(?:    .*\n)*?    permissions:\n((?:      .*\n)+?)(?=    with:|\z)/m)?.[1]
+    assert.ok(permissionsBlock, "the caller job must declare its permissions block")
+    assert.deepEqual(
+      permissionsBlock.trim().split("\n").map((line) => line.trim()),
+      ["contents: read"],
+      "the caller job must grant exactly contents: read - nothing more",
+    )
+    assert.ok(!/:\s*write\b/.test(caller), "no scope may be granted a write value anywhere in the caller (GitHub writes scopes as 'scope: write')")
   })
 
   it("passes no secrets (the run needs none)", () => {
@@ -91,6 +97,7 @@ describe("the repo-local Stryker wiring (the caller wiring requirements)", () =>
 
   it("declares @stryker-mutator/core as a devDependency (the kit workflow installs with npm ci)", () => {
     assert.match(pkg.devDependencies["@stryker-mutator/core"], /^\^10\./)
+    assert.equal(pkg.scripts["mutation"], "stryker run", "the kit workflow's run step invokes npm run mutation - dropping the script must fail here, not only in CI")
   })
 
   it("mutates the shipped plugin surface: the entrypoint and the src modules, never the tests", () => {

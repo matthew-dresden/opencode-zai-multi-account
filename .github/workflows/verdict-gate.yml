@@ -33,7 +33,7 @@
 # the comments through the API itself.
 #
 # required-checks mirrors the checks this repository's own workflows emit on
-# every pull-request head (ci.yml, security.yml, actionlint.yml), minus two
+# every pull-request head (ci.yml, security.yml, actionlint.yml), minus three
 # documented exclusions: version-immutability is skipped by design for
 # release-bot PRs, so no verdict could ever attest it there; the gate
 # cannot attest its own verdict-gate run (it is the run in flight); and

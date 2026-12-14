@@ -55,8 +55,8 @@ concurrency:
 
 jobs:
   mutation-report:
-    uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@d690a115b178d98808c51da6aa37b771cd68320f # v0.0.0-kit (kit @ d690a11, AzDO #2963; bump the pin and the kit-ref input together)
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@69b15e09fdb9048a70f715e0bae2e0fb1c9df662 # v0.0.0-kit (kit @ 69b15e0, AzDO #2963; bump the pin and the kit-ref input together)
     permissions:
       contents: read
     with:
-      kit-ref: d690a115b178d98808c51da6aa37b771cd68320f # the same SHA the uses: line above pins
+      kit-ref: 69b15e09fdb9048a70f715e0bae2e0fb1c9df662 # the same SHA the uses: line above pins
