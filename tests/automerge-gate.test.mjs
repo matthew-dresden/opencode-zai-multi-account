@@ -25,11 +25,15 @@
  *       variable), disarm on refusal, unchanged --auto --squash enablement
  *   (k) Dependabot Auto-merge workflow shape: pull_request trigger, dependabot
  *       actor/branch no-op gate, draft refusal, raised permissions, --auto
+ *   (l) the disarm step delivers the mutation through gh's typed field: gh's
+ *       raw-field form (-f) passes "@-" verbatim and the API parse-errors it
  */
 
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { describe, test } from "node:test"
 
@@ -356,6 +360,145 @@ describe("the Automerge workflow carries the hardened arming flow", () => {
     assert.match(text, /disablePullRequestAutoMerge/)
     assert.match(text, /failure\(\)/)
     assert.match(text, /steps\.state\.outputs\.already_enabled == 'true'/)
+  })
+
+  // gh's flag contract: -f/--raw-field passes a value verbatim, while
+  // -F/--field expands @- (stdin) and @file. The disarm step feeds the
+  // mutation through a heredoc, so the raw-field form sends the literal "@-"
+  // as the GraphQL query and the API answers with a parse error - the
+  // mutation never leaves the runner, and an armed pull request stays armed.
+  // The stub below reimplements that contract plus the endpoint's parse of
+  // the delivered query, so the behavioral test fails on the raw-field form
+  // and passes once the step rides the typed field.
+
+  /** A stub gh (CommonJS, extensionless): models gh's field contract, then the GraphQL endpoint's parse of the delivered query, logging what the API would receive. */
+  const STUB_GH = `#!/usr/bin/env node
+// Test stub: models gh's raw-field (-f: value verbatim) vs typed-field
+// (-F: @- reads stdin, @file reads a file) contract, then the GraphQL
+// endpoint's parse of the delivered query field. STUB_API_LOG records what
+// the API would actually receive.
+const fs = require("node:fs")
+
+const argv = process.argv.slice(2)
+const fields = {}
+const usage = []
+for (let index = 0; index < argv.length; index++) {
+  const flag = argv[index]
+  if (flag === "-f" || flag === "-F" || flag === "--raw-field" || flag === "--field") {
+    const pair = argv[index + 1] === undefined ? "" : argv[index + 1]
+    index += 1
+    const eq = pair.indexOf("=")
+    const key = eq === -1 ? pair : pair.slice(0, eq)
+    let value = eq === -1 ? "" : pair.slice(eq + 1)
+    if ((flag === "-F" || flag === "--field") && value.startsWith("@")) {
+      const source = value.slice(1)
+      value = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8")
+    }
+    fields[key] = value
+    usage.push(flag)
+  } else {
+    usage.push(flag)
+  }
+}
+
+const query = fields.query === undefined ? "" : fields.query
+const id = fields.id === undefined ? "" : fields.id
+const log = (delivered, reason) => {
+  fs.appendFileSync(
+    process.env.STUB_API_LOG,
+    JSON.stringify({
+      delivered,
+      reason,
+      usage: usage.join(" "),
+      query_first_line: query.split("\\n")[0],
+      id,
+    }) + "\\n",
+  )
+}
+
+if (!query.startsWith("mutation")) {
+  process.stderr.write('gh: Expected one of SCHEMA, SCALAR, TYPE, ENUM, INPUT, UNION, INTERFACE, actual: DIR_SIGN ("@") at [1, 1]\\n')
+  log(false, "the delivered query is not GraphQL")
+  process.exit(1)
+}
+if (!query.includes("disablePullRequestAutoMerge")) {
+  process.stderr.write("gh: the delivered query is not the disarm mutation\\n")
+  log(false, "wrong mutation")
+  process.exit(1)
+}
+if (id === "") {
+  process.stderr.write("gh: the disarm mutation carries no id field\\n")
+  log(false, "missing id")
+  process.exit(1)
+}
+log(true, "delivered")
+process.stdout.write('{"data":{"disablePullRequestAutoMerge":{"clientMutationId":null}}}\\n')
+`
+
+  /** Every `run: |` block in the workflow, dedented to shell text. */
+  const runBlocks = () => {
+    const lines = workflowCode(automergeWorkflowPath).split("\n")
+    const blocks = []
+    for (let index = 0; index < lines.length; index++) {
+      if (lines[index].trim() !== "run: |") continue
+      const indent = lines[index].indexOf("run") + 2
+      const block = []
+      let cursor = index + 1
+      while (
+        cursor < lines.length &&
+        (lines[cursor].trim() === "" || lines[cursor].startsWith(" ".repeat(indent)))
+      ) {
+        block.push(lines[cursor].trim() === "" ? "" : lines[cursor].slice(indent))
+        cursor++
+      }
+      blocks.push(block.join("\n"))
+      index = cursor - 1
+    }
+    return blocks
+  }
+
+  /** The disarm step's shell command: the run block carrying the mutation. */
+  const disarmCommand = () => {
+    const block = runBlocks().find((text) => text.includes("disablePullRequestAutoMerge"))
+    if (block === undefined) {
+      return assert.fail("no disarm run block found in the Automerge workflow")
+    }
+    return block
+  }
+
+  test("the disarm command, run through a stub gh, delivers the mutation to the API", () => {
+    const command = disarmCommand()
+    const scratch = mkdtempSync(join(tmpdir(), "automerge-gate-gh-stub-"))
+    try {
+      const binDir = join(scratch, "bin")
+      mkdirSync(binDir, { recursive: true })
+      writeFileSync(join(binDir, "gh"), STUB_GH, { mode: 0o755 })
+      const apiLog = join(scratch, "api.log")
+      const result = spawnSync("bash", ["-c", command], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_TOKEN: TOKEN,
+          PR_NODE_ID: "PR_kwDOfakeNodeId",
+          STUB_API_LOG: apiLog,
+        },
+      })
+      assert.equal(result.status, 0, `the disarm command exited ${result.status}: ${result.stderr}`)
+      const events = readFileSync(apiLog, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      const delivered = events[events.length - 1]
+      assert.equal(delivered.delivered, true, `the API never received the mutation: ${JSON.stringify(events)}`)
+      assert.match(delivered.query_first_line, /^mutation\(\$id:ID!\)\{disablePullRequestAutoMerge/)
+      assert.equal(delivered.id, "PR_kwDOfakeNodeId")
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  test("the heredoc mutation rides gh's typed field, never the raw field", () => {
+    const command = disarmCommand()
+    assert.match(command, /gh api graphql -F query=@- -f id="\$PR_NODE_ID" <<'MUTATION'/)
+    assert.doesNotMatch(command, /-f query=@-/)
   })
 
   test("eligibility is decided from the pull request state, not the event alone", () => {
