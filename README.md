@@ -462,51 +462,46 @@ npm run check:tarball
 npm run check:license
 ```
 
-Zero runtime dependencies. Node >= 20. The test suite also needs `python3`,
-`git` and `bash` on `PATH` (the release-branch tests spawn them).
+Zero runtime dependencies. Node >= 20. The test suite also needs `git`,
+`bash` and `gitleaks` on `PATH` (the security-hooks suite drives the real
+hooks and the scanner; the automerge-gate suite spawns `node`).
 
 ### Release flow
 
-1. A push to `main` triggers `.github/workflows/main-validation.yml`. Its
-   `skip-check` job flags a commit whose message starts with `chore(release):`
-   (the release PR's own merge, see step 2); the `validate` and `release-pr`
-   jobs run only when that flag is not set, so they run for every other push.
-   The `validate` job reruns the gates; the `release-pr` job calculates the
-   next version from conventional commits since the last `v*` tag, bumps
-   `package.json`, inserts the new entry at the top of `CHANGELOG.md` (below
-   the title, newest first), publishes the result to
-   `release/vX.Y.Z` with `ci/publish_release_branch.py`, and opens a
-   `chore(release): vX.Y.Z` PR. Another push to `main` before that PR is merged
-   recomputes the same version:
-   - If `release/vX.Y.Z` already exists on the remote, the new release commit
-     is added on top of it and also merges in the current `main` when the
-     branch does not already contain it. If the branch already holds the same
-     tree and contains `main`, nothing is pushed.
-   - The update is always a plain push: no force flag, no lease. A rejected
-     push fails the job, as does a `git ls-remote` failure other than "branch
-     not found". If the branch is absent and the release tree equals `main`
-     (nothing to release), the job also fails without pushing.
-   - The `Open release PR` step runs `gh pr list --state open` for
-     `release/vX.Y.Z` into `main`: if any open PR is reported it creates no new
-     one, otherwise it creates one, and a failing `gh pr list` fails the job.
-     A test executes the step's script with a stub `gh`; the query passes
-     `--state open`.
-2. Merging the release PR is itself a push to `main`, and its
-   `chore(release): vX.Y.Z` message makes `skip-check` skip `validate` and
-   `release-pr`. `.github/workflows/tag-release.yml` runs on every push to
-   `main` but acts only on such a `chore(release):` commit: it tags `vX.Y.Z`
-   (skipped if that tag already exists) and, when it created the tag, creates
-   the GitHub Release. Tags come only from this workflow, never by hand.
+The release flow rides the shared release kit's reusable workflow
+(`matthew-dresden/opencode-release-kit`, AzDO #2962): `.github/workflows/release.yml`
+is a SHA-pinned reusable-workflow caller (the verdict-gate caller's pattern).
+The two arms of one release, inside the called workflow:
 
-Layout: `ci/` holds the release pipeline helpers (version calculation,
-changelog, PR-title and release-commit checks, release-branch publishing).
-`tests/release-branch.test.mjs` covers the release-branch publishing (real git
-against a bare remote with `receive.denyNonFastForwards`, a rejecting
-`pre-receive` hook, and a recording `git` shim pinning the plain push),
-annotation escaping, the `Open release PR` step executed with a stub `gh`, the
-`release-pr` job shape, and a YAML-safety guard over every workflow's inline
-`run:` scalars. Set `ACTIONLINT_BIN` to a real `actionlint` binary to also run
-it over every workflow from that test file.
+1. Every push of conventional commits to `main` opens or refreshes the
+   `chore(release): vX.Y.Z` pull request: the highest bump across the commits
+   since the last release tag, with the bumped `package.json` and the
+   generated changelog block riding the release branch.
+2. The release PR's merge (itself a push of a `chore(release):` commit) tags
+   `vX.Y.Z` - tags are immutable release coordinates, created only by the
+   release automation, never by hand; the kit's executor refuses to move an
+   existing tag - and publishes the GitHub release with notes generated from
+   the merged pull requests.
+
+Caller contract (pinned by `tests/release-caller.test.mjs`): the caller pins
+the kit's main commit SHA and restates the same SHA as the required
+`kit-ref` input (the equality test makes a Dependabot pin bump that skips the
+input fail loud); the existing `GH_APP_ID` / `GH_APP_PRIVATE_KEY` repo secrets
+pass as the named `app-id` / `app-private-key` workflow-call secrets, never
+`secrets: inherit`; the App token is minted at runtime with the least scopes
+the arm needs, and the release-bot identity comes from the
+`RELEASE_BOT_LOGIN` repo variable. The canary-gated GitHub Packages publish
+job moved here verbatim from tag-release.yml: manual `workflow_dispatch` AND
+the `REGISTRY_READY` repository variable (intentionally absent until the
+canary probe passes), so nothing is ever published until then.
+
+Layout: `ci/` holds the checks the pull-request gate still runs locally
+(PR-title validation, release-commit detection, version-immutability
+scanning). `tests/release-caller.test.mjs` pins the release caller's shape
+(kit pin, kit-ref equality, named-secrets surface, triggers, canary gate,
+superseded-machinery removal) and carries the workflow YAML-safety guard over
+every workflow's inline `run:` scalars. Set `ACTIONLINT_BIN` to a real
+`actionlint` binary to also run it over every workflow from that test file.
 
 ## Provenance and disclosure
 
