@@ -460,11 +460,35 @@ npm test            # node --test over all suites (runs concurrently)
 npm run lint        # node --check over every shipped source (same as CI)
 npm run check:tarball
 npm run check:license
+npm run mutation    # the StrykerJS mutation report (advisory; AzDO #2963 phase 1)
 ```
 
 Zero runtime dependencies. Node >= 20. The test suite also needs `git`,
 `bash` and `gitleaks` on `PATH` (the security-hooks suite drives the real
-hooks and the scanner; the automerge-gate suite spawns `node`).
+hooks and the scanner; the automerge-gate suite spawns `node`). The mutation
+run needs no extra system tools (`npm ci` installs `@stryker-mutator/core`
+from the committed lock file).
+
+### Mutation testing (advisory report, AzDO #2963 phase 1)
+
+Every pull request runs the kit's mutation report (`.github/workflows/mutation-report.yml`,
+calling the shared kit's reusable workflow, SHA-pinned): StrykerJS mutates
+`index.js` and `src/**/*.js` and runs the `test:mutation` suite (the logic
+suites; the 21-second process-spawning `security-hooks` and the other meta
+suites stay out because the command runner prices the full command per
+mutant), then publishes the mutation score, the surviving-mutant table and
+the full JSON/HTML reports to the job summary and the `mutation-report`
+artifact. The run is advisory: `stryker.config.json` sets
+`thresholds.break` to `null`, the check is not in the verdict gate's
+required list, and a low score never fails a pull request. It exists to
+enumerate the surviving mutants automatically instead of every judge panel
+hand-probing for them (the zai PR #12/#13 survivor loop); a minimum-score
+gate is the AzDO item's phase 2 and lands only once scores stabilize. Run
+it locally with `npm run mutation`. Local baseline at the introduced surface
+(macOS arm64, node 22, concurrency 3): score 84.54% - 1234 killed, 18
+timeout, 229 survived, 0 no-coverage across 1481 mutants; `redact.js` and
+`request-body.js` are the weakest files and the honest next test targets.
+CI publishes the authoritative per-PR score.
 
 ### Release flow
 
@@ -500,8 +524,12 @@ Layout: `ci/` holds the checks the pull-request gate still runs locally
 scanning). `tests/release-caller.test.mjs` pins the release caller's shape
 (kit pin, kit-ref equality, named-secrets surface, triggers, canary gate,
 superseded-machinery removal) and carries the workflow YAML-safety guard over
-every workflow's inline `run:` scalars. Set `ACTIONLINT_BIN` to a real
-`actionlint` binary to also run it over every workflow from that test file.
+every workflow's inline `run:` scalars. `tests/mutation-caller.test.mjs` pins
+the mutation-report caller's shape the same way (kit pin, pull_request-only
+trigger, the exact `contents: read` grant, no secrets) plus the repo-local
+Stryker wiring (break null, report paths, command/script equality). Set
+`ACTIONLINT_BIN` to a real `actionlint` binary to also run actionlint over
+every workflow from the release-caller test file.
 
 ## Provenance and disclosure
 

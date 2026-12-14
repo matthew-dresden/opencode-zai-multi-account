@@ -1,0 +1,50 @@
+# The release kit's mutation report (matthew-dresden/opencode-release-kit,
+# AzDO #2963 phase 1): StrykerJS as an advisory CI report on every pull
+# request. The reusable workflow carries all the machinery (checkout,
+# npm ci, the stryker run, the score-and-survivors job summary, the
+# JSON/HTML artifact upload), so the caller below is deliberately thin:
+# a pull_request trigger, a concurrency group, one job that calls the
+# kit's mutation-report.yml at a full 40-hex SHA and grants it
+# contents: read - exactly what the called workflow's mutation-report job
+# requests (the reusable-workflow nesting rule).
+#
+# Advisory by contract (AzDO #2963): this repo's stryker.config.json sets
+# thresholds.break to null, so a low mutation score never fails the job,
+# and mutation-report is NOT in the verdict gate's required-checks list -
+# it is a documented exclusion there. The run goes red only for real
+# failures (install, stryker crash, missing report). The score becomes a
+# required gate only in the AzDO item's phase 2, once per-repo scores
+# stabilize; flipping it is a per-repo owner decision (set break, then
+# add the check name to required-checks).
+#
+# What the run publishes per pull request head: the mutation score, the
+# killed/timeout/survived counts and the first 25 surviving mutants in the
+# job summary, and the full JSON/HTML report pair as the mutation-report
+# artifact - the judge-by-judge survivor discovery loop ends here: the
+# survivors are enumerated by the run, not hand-probed per panel.
+#
+# Per-repo wiring this repository carries (see tests/mutation-caller.test.mjs,
+# which pins all of it): stryker.config.json (command runner,
+# reports/mutation/, break null), the test:mutation npm script (the fast
+# logic suites - the command runner prices the full command per mutant, so
+# the 21-second process-spawning security-hooks suite stays out), and the
+# @stryker-mutator/core devDependency with the committed package-lock the
+# workflow installs from (this repo's first lock file; the npm test job
+# stays install-free because the shipped plugin keeps zero runtime
+# dependencies).
+name: Mutation Report
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: mutation-report-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mutation-report:
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@614898ef1462e71245fc3ec7f0d06f0cb0aaa168 # v0.0.0-kit (kit @ 614898e, AzDO #2963; bump the pin when the kit's main moves)
+    permissions:
+      contents: read
