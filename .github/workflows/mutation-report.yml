@@ -32,6 +32,16 @@
 # workflow installs from (this repo's first lock file; the npm test job
 # stays install-free because the shipped plugin keeps zero runtime
 # dependencies).
+#
+# The concurrency group is deliberately DISTINCT from the kit workflow's
+# own group prefix (mutation-report-caller-* vs mutation-report-*): the
+# workflow_call context propagates the caller's github.event, so a nested
+# run computes the same group name as its caller run when the prefixes
+# match - GitHub detects that as a concurrency deadlock and cancels the
+# run at load ("Canceling since a deadlock was detected ... between a top
+# level workflow and 'mutation-report'", measured on this repo's first
+# caller run). The caller prefix keeps caller-side cancel-in-progress
+# while the nested run's own group never collides.
 name: Mutation Report
 
 on:
@@ -40,7 +50,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: mutation-report-${{ github.event.pull_request.number }}
+  group: mutation-report-caller-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:

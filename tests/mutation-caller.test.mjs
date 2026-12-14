@@ -30,6 +30,11 @@ describe("the Mutation Report workflow caller (the kit's mutation report, SHA-pi
     assert.ok(!caller.includes("workflow_dispatch"), "the report is a pull-request report, not a manual one")
   })
 
+  it("keeps its concurrency group distinct from the kit workflow's group (same prefix deadlocks the nested run at load)", () => {
+    assert.match(caller, /^  group: mutation-report-caller-\$\{\{ github\.event\.pull_request\.number \}\}$/m)
+    assert.ok(!/^  group: mutation-report-\$\{/m.test(caller), "the caller group must not collide with the called workflow's group prefix")
+  })
+
   it("grants the job contents: read - exactly what the called workflow's job requests", () => {
     assert.match(caller, /^jobs:\n  mutation-report:\n    uses: /m)
     assert.match(caller, /^    permissions:\n      contents: read$/m)
