@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0] - 2026-12-14
+
+### Maintenance
+
+- the disarm mutation rides gh's typed field (-F), not the raw field (-f) (#31)
+- the automerge arms only on a verdict marker attesting the current head (AzDO 2982) (#27)
+
 ## [2.2.0] - 2026-12-13
 
 ### Maintenance
