@@ -33,10 +33,14 @@
 # the comments through the API itself.
 #
 # required-checks mirrors the checks this repository's own workflows emit on
-# every pull-request head (ci.yml, security.yml, actionlint.yml), minus two
+# every pull-request head (ci.yml, security.yml, actionlint.yml), minus three
 # documented exclusions: version-immutability is skipped by design for
-# release-bot PRs, so no verdict could ever attest it there, and the gate
-# cannot attest its own verdict-gate run (it is the run in flight). Branch
+# release-bot PRs, so no verdict could ever attest it there; the gate
+# cannot attest its own verdict-gate run (it is the run in flight); and
+# mutation-report (the kit's StrykerJS report, AzDO #2963 phase 1) is
+# advisory by design - its score never fails a pull request until the
+# AzDO item's phase 2 makes a minimum kill-rate a required gate once
+# scores stabilize. Branch
 # protection also requires GitHub's default-setup CodeQL contexts (CodeQL,
 # Analyze (actions), Analyze (javascript-typescript), Analyze (python)); they
 # are emitted by GitHub's default setup, not by this repository's workflow

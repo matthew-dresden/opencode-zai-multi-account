@@ -2,3 +2,5 @@ node_modules/
 *.tgz
 __pycache__/
 *.py[cod]
+reports/
+.stryker-tmp/
