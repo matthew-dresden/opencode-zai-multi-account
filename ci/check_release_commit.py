@@ -3,9 +3,10 @@
 Adapted from the prose-style release pipeline (identical logic; import
 package renamed to ci).
 
-Release commits start with 'chore(release):' and are created by the
-release PR job. The pipeline should not release again for these commits;
-the tag-release workflow uses them to create the tag and GitHub Release.
+Release commits start with 'chore(release):' and are created by the shared
+release kit's release workflow (its release-PR arm's merge). The pipeline should
+not release again for these commits; the kit's tag arm uses them to create the
+tag and GitHub Release.
 
 Usage:
     python3 -m ci.check_release_commit \
@@ -13,8 +14,8 @@ Usage:
         --output "$GITHUB_OUTPUT"
 
 Outputs written to $GITHUB_OUTPUT:
-    should_skip: true when the commit is a release commit
-    release_version: the version captured from the message, empty otherwise
+    should_skip: true when the commit is a release commit (the kit's
+    release-PR arm skips it; the tag arm acts on it)
 
 Exit code 0 on success, 1 on error.
 """
@@ -61,7 +62,6 @@ def main() -> None:
 
     with pathlib.Path(args.output).open("a") as f:
         f.write(f"should_skip={'true' if result['should_skip'] else 'false'}\n")
-        f.write(f"release_version={result['release_version']}\n")
 
 
 if __name__ == "__main__":

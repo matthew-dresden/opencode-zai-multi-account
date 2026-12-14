@@ -1,0 +1,80 @@
+# The opencode release kit's release workflow (matthew-dresden/opencode-release-kit,
+# AzDO #2962): the SAME release automation every plugin repository runs, as a
+# SHA-pinned reusable-workflow caller - the verdict-gate caller's pattern. The
+# caller pins the kit's workflow by full 40-hex commit SHA and restates that
+# SHA as the required kit-ref input (the caller's shape test pins the
+# equality, so a Dependabot pin bump that skips the input fails loud; the
+# input exists because actionlint does not yet know the job.workflow_*
+# self-identity context properties).
+#
+# What this replaced (this repository's per-repo release machinery): the
+# release-pr job of main-validation.yml and the tag job of tag-release.yml.
+# What this kept: the canary-gated GitHub Packages publish job below (moved
+# from tag-release.yml; only the job reference and the action pinning
+# changed), the release-bot identity for the version-immutability exemption
+# via the RELEASE_BOT_LOGIN repo variable (the kit's release arms
+# authenticate with the passed app-id/app-private-key), and the tag
+# protocol - tags are created only by the release automation, never by hand,
+# and the kit's executor refuses to move an existing tag (tags are immutable
+# release coordinates).
+#
+# The two arms of one release (inside the called workflow):
+#   - every push that is not itself a release commit opens/refreshes the
+#     chore(release): vX.Y.Z pull request (the highest bump across the
+#     commits since the last release tag; the bumped package.json and the
+#     generated changelog block ride the release branch);
+#   - the release PR's merge tags the release commit (vX.Y.Z, immutable) and
+#     publishes the GitHub release with notes generated from the merged pull
+#     requests.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@94fc8ced9c897a1c7eacea14edb97cf8536e929b # v0.0.0-kit (kit main @ 94fc8ce, AzDO #2962; bump the pin and the kit-ref input together)
+    with:
+      kit-ref: 94fc8ced9c897a1c7eacea14edb97cf8536e929b # the same SHA the uses: line above pins
+      tag-prefix: v
+      branch-prefix: release/
+      base-branch: main
+    secrets:
+      app-id: ${{ secrets.GH_APP_ID }}
+      app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+  # The registry-publish path, moved from tag-release.yml (only the job
+  # reference and the action pinning changed): manual workflow_dispatch AND
+  # the repository variable REGISTRY_READY == 'true'. The variable is intentionally absent until the
+  # GitHub Packages canary probe passes; until then this job never runs and
+  # nothing is ever published.
+  publish:
+    needs: [release]
+    if: github.event_name == 'workflow_dispatch' && vars.REGISTRY_READY == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          registry-url: "https://npm.pkg.github.com"
+
+      - name: Publish to GitHub Packages
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish

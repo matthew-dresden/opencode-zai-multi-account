@@ -11,19 +11,11 @@ concurrency:
   group: main-validation
   cancel-in-progress: false
 
-# Release-bot identity comes from the RELEASE_BOT_LOGIN repo variable, not a
-# literal, so identity changes never require a workflow edit. Fail-closed:
-# when unset, App-token minting in release-pr fails loudly.
-env:
-  GIT_USER: ${{ vars.RELEASE_BOT_LOGIN }}
-  GIT_USER_EMAIL: ${{ vars.RELEASE_BOT_LOGIN }}@users.noreply.github.com
-
 jobs:
   skip-check:
     runs-on: ubuntu-latest
     outputs:
       should_skip: ${{ steps.check.outputs.should_skip }}
-      release_version: ${{ steps.check.outputs.release_version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -80,82 +72,3 @@ jobs:
         shell: bash
         run: node scripts/check-tarball.mjs
 
-  release-pr:
-    needs: [skip-check, validate]
-    if: needs.skip-check.outputs.should_skip != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
-
-      - name: Fetch latest main and tags
-        shell: bash
-        run: git fetch origin main --tags
-
-      - name: Configure git
-        shell: bash
-        run: |
-          git config user.name "${GIT_USER}"
-          git config user.email "${GIT_USER_EMAIL}"
-
-      - name: Calculate version
-        id: calc
-        shell: bash
-        run: python3 -m ci.ci_calculate_version --output "${GITHUB_OUTPUT}"
-
-      - name: Create release branch
-        shell: bash
-        env:
-          FULL_TAG: ${{ steps.calc.outputs.full_tag }}
-        run: |
-          git reset --hard origin/main
-          git checkout -b "release/${FULL_TAG}"
-
-      - name: Update version files
-        shell: bash
-        env:
-          NEXT_VERSION: ${{ steps.calc.outputs.next_version }}
-        run: python3 -m ci.update_version_files --version "${NEXT_VERSION}"
-
-      - name: Generate changelog
-        shell: bash
-        env:
-          NEXT_VERSION: ${{ steps.calc.outputs.next_version }}
-        run: python3 -m ci.ci_generate_changelog --version "${NEXT_VERSION}" --output "${GITHUB_OUTPUT}"
-
-      - name: Commit release changes
-        shell: bash
-        env:
-          FULL_TAG: ${{ steps.calc.outputs.full_tag }}
-          PYTHONDONTWRITEBYTECODE: 1
-        run: |
-          python3 -m ci.publish_release_branch --tag "${FULL_TAG}" --message "chore(release): ${FULL_TAG}"
-
-      - name: Open release PR
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          FULL_TAG: ${{ steps.calc.outputs.full_tag }}
-          NEXT_VERSION: ${{ steps.calc.outputs.next_version }}
-        run: |
-          set -euo pipefail
-          open_prs="$(gh pr list --repo '${{ github.repository }}' --base main --head "release/${FULL_TAG}" --state open --json number --jq 'length')"
-          if [ "${open_prs}" != "0" ]; then
-            echo "Open release PR for release/${FULL_TAG} already exists; the branch update above is its update"
-            exit 0
-          fi
-          gh pr create \
-            --repo '${{ github.repository }}' \
-            --base main \
-            --head "release/${FULL_TAG}" \
-            --title "chore(release): ${FULL_TAG}" \
-            --body "Automated release PR. Bumps package.json to ${NEXT_VERSION} and updates the changelog. Merging creates tag ${FULL_TAG} and the GitHub Release."
