@@ -10,14 +10,16 @@
 # What this replaced (this repository's per-repo release machinery): the
 # release-pr job of main-validation.yml and the tag job of tag-release.yml.
 # What this kept: the canary-gated GitHub Packages publish job below (moved
-# verbatim from tag-release.yml, its actions now SHA-pinned), the release-bot
-# identity via the RELEASE_BOT_LOGIN repo variable, and the tag protocol -
-# tags are created only by the release automation, never by hand, and the
-# kit's executor refuses to move an existing tag (tags are immutable release
-# coordinates).
+# from tag-release.yml; only the job reference and the action pinning
+# changed), the release-bot identity for the version-immutability exemption
+# via the RELEASE_BOT_LOGIN repo variable (the kit's release arms
+# authenticate with the passed app-id/app-private-key), and the tag
+# protocol - tags are created only by the release automation, never by hand,
+# and the kit's executor refuses to move an existing tag (tags are immutable
+# release coordinates).
 #
 # The two arms of one release (inside the called workflow):
-#   - every push of conventional commits to main opens/refreshes the
+#   - every push that is not itself a release commit opens/refreshes the
 #     chore(release): vX.Y.Z pull request (the highest bump across the
 #     commits since the last release tag; the bumped package.json and the
 #     generated changelog block ride the release branch);
@@ -49,9 +51,9 @@ jobs:
       app-id: ${{ secrets.GH_APP_ID }}
       app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 
-  # The registry-publish path, moved verbatim from tag-release.yml (its
-  # actions SHA-pinned): manual workflow_dispatch AND the repository variable
-  # REGISTRY_READY == 'true'. The variable is intentionally absent until the
+  # The registry-publish path, moved from tag-release.yml (only the job
+  # reference and the action pinning changed): manual workflow_dispatch AND
+  # the repository variable REGISTRY_READY == 'true'. The variable is intentionally absent until the
   # GitHub Packages canary probe passes; until then this job never runs and
   # nothing is ever published.
   publish:

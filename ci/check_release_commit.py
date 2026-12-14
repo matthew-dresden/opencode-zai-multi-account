@@ -14,8 +14,8 @@ Usage:
         --output "$GITHUB_OUTPUT"
 
 Outputs written to $GITHUB_OUTPUT:
-    should_skip: true when the commit is a release commit
-    release_version: the version captured from the message, empty otherwise
+    should_skip: true when the commit is a release commit (the kit's
+    release-PR arm skips it; the tag arm acts on it)
 
 Exit code 0 on success, 1 on error.
 """
@@ -62,7 +62,6 @@ def main() -> None:
 
     with pathlib.Path(args.output).open("a") as f:
         f.write(f"should_skip={'true' if result['should_skip'] else 'false'}\n")
-        f.write(f"release_version={result['release_version']}\n")
 
 
 if __name__ == "__main__":
