@@ -3,9 +3,10 @@
 Adapted from the prose-style release pipeline (identical logic; import
 package renamed to ci).
 
-Release commits start with 'chore(release):' and are created by the
-release PR job. The pipeline should not release again for these commits;
-the tag-release workflow uses them to create the tag and GitHub Release.
+Release commits start with 'chore(release):' and are created by the shared
+release kit's release workflow (its release-PR arm's merge). The pipeline should
+not release again for these commits; the kit's tag arm uses them to create the
+tag and GitHub Release.
 
 Usage:
     python3 -m ci.check_release_commit \
