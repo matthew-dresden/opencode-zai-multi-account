@@ -30,6 +30,16 @@ describe("the Mutation Report workflow caller (the kit's mutation report, SHA-pi
     assert.ok(!caller.includes("workflow_dispatch"), "the report is a pull-request report, not a manual one")
   })
 
+  it("restates the kit pin as the kit-ref input (the two shas are equal by literal)", () => {
+    const pinned = USES.exec(caller)?.[1]
+    assert.ok(pinned, "no kit pin to restate")
+    assert.match(
+      caller,
+      new RegExp(`^      kit-ref: ${pinned} # the same SHA the uses: line above pins$`, "m"),
+      "the kit-ref input must be the same literal sha the uses: line pins - bump them together",
+    )
+  })
+
   it("keeps its concurrency group distinct from the kit workflow's group (same prefix deadlocks the nested run at load)", () => {
     assert.match(caller, /^  group: mutation-report-caller-\$\{\{ github\.event\.pull_request\.number \}\}$/m)
     assert.ok(!/^  group: mutation-report-\$\{/m.test(caller), "the caller group must not collide with the called workflow's group prefix")
