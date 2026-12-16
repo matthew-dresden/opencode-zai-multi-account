@@ -66,7 +66,7 @@
 # marks `verdict-gate` required, no pull request merges without a verdict
 # attesting its current head. Until then the check is advisory.
 #
-# Pinned to kit main e565a65e76bc96b3fc68c0f65811465d692a073b (AzDO #2979);
+# Pinned to kit main fc6b650f9b48602c1b31cf74b69424b295ece1a6 (AzDO #2979);
 # bump the pin when the kit's main moves.
 name: Verdict Gate
 
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verdict gate (registered verdict marker + required checks)
-        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@e565a65e76bc96b3fc68c0f65811465d692a073b # kit main @ e565a65 (AzDO #2979)
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@fc6b650f9b48602c1b31cf74b69424b295ece1a6 # kit main @ fc6b650 (AzDO #2979)
         with:
           repo: ${{ github.repository }}
           pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
