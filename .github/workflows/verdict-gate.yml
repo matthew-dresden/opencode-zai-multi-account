@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verdict gate (registered verdict marker + required checks)
-        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@fc6b650f9b48602c1b31cf74b69424b295ece1a6 # kit main @ fc6b650 (AzDO #2979)
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@e381069de9fc49353b92b650e6759c2510d00b0b # kit main @ fc6b650 (AzDO #2979)
         with:
           repo: ${{ github.repository }}
           pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
