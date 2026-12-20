@@ -502,18 +502,13 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     assert.deepEqual([...gate].sort(), expected)
   })
 
-  test("comment re-runs stay guarded to pull-request comments", () => {
-    const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
-    assert.ok(text.includes("github.event.issue.pull_request != null"), "the issue_comment guard must stay in the job's if")
-  })
-
-  test("rides pull_request with the push types; the platform-blocked pull_request_target is gone", () => {
+  test("the gate never skips: sole pull_request trigger with the push types plus labeled, no issue_comment re-run, no job-level if", () => {
     const text = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
     const onLines = topLevelBlock(text, "on")
-    assert.match(onLines.join("\n"), /^ {2}pull_request:\n {4}types: \[opened, synchronize, reopened\]$/m, "the pull_request trigger with push types is missing")
-    assert.match(onLines.join("\n"), /^ {2}issue_comment:\n {4}types: \[created, edited\]$/m, "the guarded issue_comment re-run trigger is missing")
+    assert.match(onLines.join("\n"), /^ {2}pull_request:\n {4}types: \[opened, synchronize, reopened, labeled\]$/m, "the sole pull_request trigger with the labeled green-flip type is missing")
+    assert.equal(onLines.filter((line) => /^ {2}[a-z_]+:/.test(line)).length, 1, "pull_request is the only trigger - the privileged issue_comment re-run is retired by the trigger redesign")
     assert.doesNotMatch(code(onLines).join("\n"), /pull_request_target/, "pull_request_target is platform-blocked and must not be a live trigger")
-    assert.match(text, /github\.event_name == 'pull_request' \|\| github\.event\.issue\.pull_request != null/, "the job's event-name guard must match the pull_request trigger")
+    assert.doesNotMatch(text, /^ {4}if:/m, "the gate never skips: a job-level if would report Success while skipped")
   })
 
   test("the gate job grants exactly the composite's API reads, declared at the job level", () => {

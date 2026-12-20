@@ -11,26 +11,60 @@
 # panel posts a verdict attesting the current head, this check reports a typed
 # refusal - a missing verdict is never a pass.
 #
-# Triggers: pull_request (types opened/synchronize/reopened) gates every push
-# to a pull request, and issue_comment (created, edited) re-runs the gate
-# when a comment lands - the verdict marker IS a comment, so the gate turns
-# green the moment the panel's verdict arrives, without a new push.
-# pull_request_target is NOT used: since 2026-12-02 GitHub blocks it in
-# public repositories without an explicit Actions event policy, and a blocked
-# run dies as a zero-job startup_failure - this workflow startup-failed on
-# every pull request while it rode pull_request_target (the dependabot
-# auto-merge twin measured the same on every run under the block; the fix
-# pattern is that workflow's). Under plain pull_request the workflow file that executes is
-# the pull request's merge-ref copy, so a pull request CAN weaken its own
-# gate copy; what keeps the gate honest is that the executed code is the
-# SHA-pinned composite from the release kit (never the pull request's), the
-# job checks out no code and runs no pull-request script, and the enforcement
-# plane a pull request cannot rewrite is branch protection's required checks
-# once the owner arms them plus CODEOWNERS review of .github/ - and the
-# issue_comment path executes the default branch's copy of this workflow.
-# Only pull-request comments re-run the gate (the job's if guards that), and
-# the workflow never reads the comment text itself: the gate module fetches
-# the comments through the API itself.
+# Triggers: pull_request alone, with types opened/synchronize/reopened/
+# labeled. Every push to a pull request gates fail-closed (the typed refusal
+# is the expected RED advisory state), and every labeled event - including
+# labels that have nothing to do with the verdict - runs the full gate
+# again. There is deliberately NO job-level if and NO skip branch: GitHub's
+# documented required-status-check semantics count a skipped job as Success
+# ("A job is skipped by a conditional -> the job reports Success";
+# successful check statuses are success, skipped, and neutral), so a
+# label-gated skip would let any triage actor flip a RED gate to a
+# skipped-as-success check on the head sha once this check is armed as
+# required. The gate never skips: a labeled event recomputes the true
+# verdict for the current head, and a duplicate typed refusal is the price
+# of fail-closed. The label the merge discipline arms on is the
+# driver-applied judge-panel-passed verdict - the green-flip moment - but
+# the label only ARMS the run: the gate still fetches the pull request's
+# comments through the API and requires the registered verdict marker from
+# the declared writer attesting the current head sha - the marker
+# AUTHORIZES, no label or comment ever bypasses it. The concurrency group
+# keys on the pull request number, so the push and label runs of one pull
+# request cancel each other: the newest event's verdict - always a real
+# gate verdict - is the one that lands.
+#
+# The privileged issue_comment re-run (created, edited) is RETIRED by the
+# trigger redesign: it is a zizmor dangerous-triggers finding (an outside
+# actor authors the comment text that causes the run), and the kit's own
+# workflow policy denies it for every kit workflow (PRIVILEGED_TRIGGERS,
+# empty allowlist). The labeled type replaces the comment green-flip duty
+# with a plain pull_request type: fork-safe, a read-only token for forks,
+# no outside-actor text surface, and dangerous-triggers-clean under zizmor
+# --no-config.
+#
+# pull_request_target is still NOT used: since 2026-12-02 GitHub blocks it
+# in public repositories without an explicit Actions event policy, and a
+# blocked run dies as a zero-job startup_failure - this workflow
+# startup-failed on every pull request while it rode pull_request_target
+# (the dependabot auto-merge twin measured the same on every run under the
+# block; the fix pattern is that workflow's).
+#
+# The merge-ref residual is stated plainly: under plain pull_request the
+# executing workflow file is the pull request's merge-ref copy, so a pull
+# request CAN weaken its own gate copy - including one that reports green
+# without checking anything - and the labeled green-flip run executes that
+# same merge-ref copy. What bounds that residual today: the gate is
+# advisory until armed (a weakened copy mints only an advisory green, never
+# a merge); the weakening edit is a visible diff line in the pull request
+# of record, which the merge discipline of record judges - the judge panel
+# on the exact head and the driver-applied judge-panel-passed label the
+# automerge plane arms on (green CI alone never merges); and the marker
+# contract itself (a green run whose head carries no registered marker
+# attesting it is still the typed refusal). The executed code stays the
+# SHA-pinned composite from the release kit (never the pull request's) and
+# the job checks out no code and runs no pull-request script; the workflow
+# never reads the comment text itself: the gate module fetches the comments
+# through the API itself.
 #
 # required-checks mirrors the checks this repository's own workflows emit on
 # every pull-request head (ci.yml, security.yml, actionlint.yml), minus three
@@ -66,23 +100,20 @@
 # marks `verdict-gate` required, no pull request merges without a verdict
 # attesting its current head. Until then the check is advisory.
 #
-# Pinned to kit main fc6b650f9b48602c1b31cf74b69424b295ece1a6 (AzDO #2979);
-# bump the pin when the kit's main moves.
+# Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd; bump the pin
+# when the kit's main moves.
 name: Verdict Gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
-  issue_comment:
-    types: [created, edited]
+    types: [opened, synchronize, reopened, labeled]
 
 concurrency:
-  group: verdict-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: verdict-gate-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   verdict-gate:
-    if: ${{ github.event_name == 'pull_request' || github.event.issue.pull_request != null }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -90,11 +121,24 @@ jobs:
       checks: read
     runs-on: ubuntu-latest
     steps:
+      # Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd (the
+      # squash of kit PR #17, the never-skip gate). The kit carries no
+      # release tag a caller can pin (its one lightweight tag,
+      # v2026.12.13, sits at e565a65e and predates nothing the gate
+      # needs), so the version marker beside the sha records the pin's
+      # landing date (2026.12.19); a kit bump rewrites the sha and the
+      # version marker together. The gate action's bytes are identical
+      # across the fleet's pins (the actions/verdict-gate tree is unchanged
+      # from e565a65e through 9971afac, and the gate's imported helpers -
+      # ghHeaders and walkPages in scripts/release/github-api.mjs - are
+      # unchanged too), so this bump is version hygiene and fleet
+      # uniformity, not a gate-behavior change. Bump the pin when the kit's
+      # main moves.
       - name: Verdict gate (registered verdict marker + required checks)
-        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@fc6b650f9b48602c1b31cf74b69424b295ece1a6 # kit main @ fc6b650 (AzDO #2979)
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@9971afac613ad96ea22457e18665d59aa492bedd # 2026.12.19
         with:
           repo: ${{ github.repository }}
-          pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
+          pr-number: ${{ github.event.pull_request.number }}
           marker: "VERDICT-PANEL: APPROVED"
           writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
           required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"

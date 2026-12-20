@@ -42,19 +42,20 @@ const text = readFileSync(callerPath, "utf8")
 // The pins and surfaces of record.
 const KIT_REPO = "matthew-dresden/opencode-release-kit"
 const ACTION_PATH = "actions/verdict-gate"
-// The manifest expectation: kit main with the annotated-tag deref fix
-// (kit PR #12) - the pin the adjudication mandates. A workflow pin that
-// drifts from this literal fails the binding assert below, and bumping this
-// constant without moving the workflow (or vice versa) fails it too.
-const EXPECTED_KIT_PIN = "fc6b650f9b48602c1b31cf74b69424b295ece1a6"
+// The manifest expectation: kit main with the never-skip gate (the squash
+// of kit PR #17, landed 2026.12.19) - the pin the fleet bump mandates. A
+// workflow pin that drifts from this literal fails the binding assert
+// below, and bumping this constant without moving the workflow (or vice
+// versa) fails it too.
+const EXPECTED_KIT_PIN = "9971afac613ad96ea22457e18665d59aa492bedd"
 const USES = new RegExp(
-  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # kit main @ [0-9a-f]+ \\(AzDO #2979\\)$`,
+  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026\.12\.19$`,
   "m",
 )
 const DECLARED_INPUTS = ["repo", "pr-number", "marker", "writer", "required-checks", "token"]
 const WITH_ITEMS = [
   "repo: ${{ github.repository }}",
-  "pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}",
+  "pr-number: ${{ github.event.pull_request.number }}",
   'marker: "VERDICT-PANEL: APPROVED"',
   "writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}",
   'required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"',
@@ -70,7 +71,7 @@ describe("the verdict-gate caller's kit-pin binding (the zai #33 adjudication fo
     const pinned = USES.exec(text)?.[1]
     assert.ok(pinned, "no kit pin to bind")
     assert.equal(pinned, EXPECTED_KIT_PIN, `the gate pin must be the manifest expectation ${EXPECTED_KIT_PIN} - bump the workflow and this test's constant together`)
-    assert.match(text, new RegExp(`^# Pinned to kit main ${EXPECTED_KIT_PIN} \\(AzDO #2979\\);`, "m"), "the header comment's pin literal must be the same sha as the uses: line - bump them together")
+    assert.match(text, new RegExp(`^# Pinned to kit main ${EXPECTED_KIT_PIN};`, "m"), "the header comment's pin literal must be the same sha as the uses: line - bump them together")
   })
 
   it("declares the kit surface in the pinned shape (the with: mapping, in order)", () => {
