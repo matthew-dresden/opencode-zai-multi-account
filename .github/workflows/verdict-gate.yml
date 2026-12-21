@@ -113,10 +113,10 @@
 # so they are declared in tests/repo-controls.test.mjs next to the checks
 # the workflow files emit; that test fails when this input and the emitted
 # checks drift apart. On the 17 Dependabot pull request heads opened on or
-# after 2026-12-19 no Analyze (...) check run was reported, so the gate
-# refuses those heads with check-missing, as branch protection already
-# holds them. A change to the protection contexts needs a matching change
-# here.
+# after 2026-12-19 (count as of 2026-12-21) no Analyze (...) check run was
+# reported, so the gate refuses those heads with check-missing, as branch
+# protection already holds them. A change to the protection contexts needs
+# a matching change here.
 #
 # Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd; bump the pin
 # when the kit's main moves.
