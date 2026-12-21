@@ -78,8 +78,8 @@
 # protection also requires GitHub's default-setup CodeQL contexts (CodeQL,
 # Analyze (actions), Analyze (javascript-typescript), Analyze (python)); they
 # are emitted by GitHub's default setup, not by this repository's workflow
-# files, and are not listed - aligning that boundary is an owner-level
-# settings decision for both kit-caller repos, out of this caller's scope.
+# files, and are listed as of the AzDO #2961/#2979 alignment - the note above
+# the pin line records where they are declared (tests/repo-controls.test.mjs).
 # The automerge enablement checks are not branch-protection required and are
 # not listed. The gate runs with no job-level conditions of its own: the
 # verdict covers a release-bot head like any other.
@@ -99,6 +99,17 @@
 # The gate joins the automerge flow through branch protection: the Automerge workflow enables auto-merge, and GitHub's auto-merge waits for every required check - so once the owner
 # marks `verdict-gate` required, no pull request merges without a verdict
 # attesting its current head. Until then the check is advisory.
+#
+# The required-checks input lists every context main's branch protection
+# requires, minus the two the gate cannot attest by construction: itself
+# (its own run is in flight while it evaluates) and version-immutability
+# (skipped by design on release-bot PRs, and the pinned gate action refuses
+# every conclusion but success). The CodeQL contexts - Analyze (actions),
+# Analyze (javascript-typescript), Analyze (python) and CodeQL - are check
+# runs of CodeQL default setup, not of a workflow file, so they are declared
+# in tests/repo-controls.test.mjs next to the checks the workflow files emit;
+# that test fails when this input and the emitted checks drift apart. A
+# change to the protection contexts needs a matching change here.
 #
 # Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd; bump the pin
 # when the kit's main moves.
@@ -141,5 +152,5 @@ jobs:
           pr-number: ${{ github.event.pull_request.number }}
           marker: "VERDICT-PANEL: APPROVED"
           writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
-          required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"
+          required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan, Analyze (actions), Analyze (javascript-typescript), Analyze (python), CodeQL"
           token: ${{ secrets.GITHUB_TOKEN }}

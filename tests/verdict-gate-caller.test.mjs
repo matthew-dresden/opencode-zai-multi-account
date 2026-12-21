@@ -58,7 +58,7 @@ const WITH_ITEMS = [
   "pr-number: ${{ github.event.pull_request.number }}",
   'marker: "VERDICT-PANEL: APPROVED"',
   "writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}",
-  'required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"',
+  'required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan, Analyze (actions), Analyze (javascript-typescript), Analyze (python), CodeQL"',
   "token: ${{ secrets.GITHUB_TOKEN }}",
 ]
 
