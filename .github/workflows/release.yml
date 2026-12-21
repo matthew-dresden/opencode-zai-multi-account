@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   release:
-    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@94fc8ced9c897a1c7eacea14edb97cf8536e929b # v0.0.0-kit (kit main @ 94fc8ce, AzDO #2962; bump the pin and the kit-ref input together)
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@3f4c87ea10450770a9c0e774ba87d952af783396 # v0.0.0-kit (kit main @ 3f4c87e, AzDO #2962; bump the pin and the kit-ref input together)
     # The called workflow's nested jobs (release-pr, tag-release) each request
     # contents: read, and a reusable-workflow caller's job must grant what its
     # nested jobs request - without this the job inherits the workflow-level
@@ -51,7 +51,7 @@ jobs:
     permissions:
       contents: read
     with:
-      kit-ref: 94fc8ced9c897a1c7eacea14edb97cf8536e929b # the same SHA the uses: line above pins
+      kit-ref: 3f4c87ea10450770a9c0e774ba87d952af783396 # the same SHA the uses: line above pins
       tag-prefix: v
       branch-prefix: release/
       base-branch: main

@@ -118,7 +118,7 @@
 # protection already holds them. A change to the protection contexts needs
 # a matching change here.
 #
-# Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd; bump the pin
+# Pinned to kit main 3f4c87ea10450770a9c0e774ba87d952af783396; bump the pin
 # when the kit's main moves.
 name: Verdict Gate
 
@@ -139,21 +139,22 @@ jobs:
       checks: read
     runs-on: ubuntu-latest
     steps:
-      # Pinned to kit main 9971afac613ad96ea22457e18665d59aa492bedd (the
-      # squash of kit PR #17, the never-skip gate). The kit carries no
-      # release tag a caller can pin (its one lightweight tag,
-      # v2026.12.13, sits at e565a65e and predates nothing the gate
-      # needs), so the version marker beside the sha records the pin's
-      # landing date (2026.12.19); a kit bump rewrites the sha and the
-      # version marker together. The gate action's bytes are identical
-      # across the fleet's pins (the actions/verdict-gate tree is unchanged
-      # from e565a65e through 9971afac, and the gate's imported helpers -
-      # ghHeaders and walkPages in scripts/release/github-api.mjs - are
-      # unchanged too), so this bump is version hygiene and fleet
-      # uniformity, not a gate-behavior change. Bump the pin when the kit's
-      # main moves.
+      # Pinned to kit main 3f4c87ea10450770a9c0e774ba87d952af783396 (the
+      # squash of kit PR #19, the kit's merged main; its
+      # actions/verdict-gate is byte-identical to the squash of kit PR
+      # #17, the never-skip gate). The kit carries no release tag a caller
+      # can pin (its lightweight tag v2026.12.13 sits at e565a65e and
+      # predates nothing the gate needs), so the version marker beside the
+      # sha records the pin's landing date (2026.12.21); a kit bump rewrites
+      # the sha and the version marker together. The gate action's bytes
+      # are identical across the fleet's pins (the actions/verdict-gate
+      # tree is unchanged from e565a65e through 3f4c87ea, and the gate's
+      # imported helpers - ghHeaders and walkPages in
+      # scripts/release/github-api.mjs - are unchanged too), so this bump
+      # is version hygiene and fleet uniformity, not a gate-behavior
+      # change. Bump the pin when the kit's main moves.
       - name: Verdict gate (registered verdict marker + required checks)
-        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@9971afac613ad96ea22457e18665d59aa492bedd # 2026.12.19
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@3f4c87ea10450770a9c0e774ba87d952af783396 # 2026.12.21
         with:
           repo: ${{ github.repository }}
           pr-number: ${{ github.event.pull_request.number }}
