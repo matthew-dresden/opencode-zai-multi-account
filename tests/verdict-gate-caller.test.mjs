@@ -42,14 +42,16 @@ const text = readFileSync(callerPath, "utf8")
 // The pins and surfaces of record.
 const KIT_REPO = "matthew-dresden/opencode-release-kit"
 const ACTION_PATH = "actions/verdict-gate"
-// The manifest expectation: kit main with the never-skip gate (the squash
-// of kit PR #17, landed 2026.12.19) - the pin the fleet bump mandates. A
+// The manifest expectation: the kit's merged main (the squash of kit PR
+// #19, landed 2026.12.21; its actions/verdict-gate is byte-identical to
+// the squash of kit PR #17, the never-skip gate) - the pin the fleet
+// bump mandates. A
 // workflow pin that drifts from this literal fails the binding assert
 // below, and bumping this constant without moving the workflow (or vice
 // versa) fails it too.
-const EXPECTED_KIT_PIN = "9971afac613ad96ea22457e18665d59aa492bedd"
+const EXPECTED_KIT_PIN = "3f4c87ea10450770a9c0e774ba87d952af783396"
 const USES = new RegExp(
-  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]19$`,
+  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]21$`,
   "m",
 )
 const DECLARED_INPUTS = ["repo", "pr-number", "marker", "writer", "required-checks", "token"]
@@ -58,7 +60,7 @@ const WITH_ITEMS = [
   "pr-number: ${{ github.event.pull_request.number }}",
   'marker: "VERDICT-PANEL: APPROVED"',
   "writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}",
-  'required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan"',
+  'required-checks: "pr-title, lint, build, test, license-check, tarball-check, actionlint, gitleaks full-history scan, Analyze (actions), Analyze (javascript-typescript), Analyze (python)"',
   "token: ${{ secrets.GITHUB_TOKEN }}",
 ]
 
