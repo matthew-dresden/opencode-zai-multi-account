@@ -135,7 +135,7 @@ jobs:
       # uniformity, not a gate-behavior change. Bump the pin when the kit's
       # main moves.
       - name: Verdict gate (registered verdict marker + required checks)
-        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@9971afac613ad96ea22457e18665d59aa492bedd # 2026.12.19
+        uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@3f4c87ea10450770a9c0e774ba87d952af783396 # 2026.12.19
         with:
           repo: ${{ github.repository }}
           pr-number: ${{ github.event.pull_request.number }}
