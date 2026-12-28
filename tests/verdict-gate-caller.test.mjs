@@ -51,7 +51,7 @@ const ACTION_PATH = "actions/verdict-gate"
 // versa) fails it too.
 const EXPECTED_KIT_PIN = "aa569ce1a3b38981f86125c9cb88161c78a09253"
 const USES = new RegExp(
-  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]21$`,
+  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]28$`,
   "m",
 )
 const DECLARED_INPUTS = ["repo", "pr-number", "marker", "writer", "required-checks", "token"]
