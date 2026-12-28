@@ -18,14 +18,19 @@
 # and the kit's executor refuses to move an existing tag (tags are immutable
 # release coordinates).
 #
-# The two arms of one release (inside the called workflow):
+# The three arms of one release (inside the called workflow; exhaustive at
+# the kit's aa569ce1 main):
 #   - every push that is not itself a release commit opens/refreshes the
 #     chore(release): vX.Y.Z pull request (the highest bump across the
 #     commits since the last release tag; the bumped package.json and the
 #     generated changelog block ride the release branch);
 #   - the release PR's merge tags the release commit (vX.Y.Z, immutable) and
 #     publishes the GitHub release with notes generated from the merged pull
-#     requests.
+#     requests;
+#   - dispatch-release (AzDO #3249) answers the repository_dispatch this
+#     repository's automerge plane emits after a Dependabot merge, refreshing
+#     the same release PR under the release-custody environment (a dispatch
+#     can never mint a tag).
 name: Release
 
 on:
