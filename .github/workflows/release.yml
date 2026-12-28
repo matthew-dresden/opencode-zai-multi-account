@@ -18,14 +18,19 @@
 # and the kit's executor refuses to move an existing tag (tags are immutable
 # release coordinates).
 #
-# The two arms of one release (inside the called workflow):
+# The three arms of one release (inside the called workflow; exhaustive at
+# the kit's aa569ce1 main):
 #   - every push that is not itself a release commit opens/refreshes the
 #     chore(release): vX.Y.Z pull request (the highest bump across the
 #     commits since the last release tag; the bumped package.json and the
 #     generated changelog block ride the release branch);
 #   - the release PR's merge tags the release commit (vX.Y.Z, immutable) and
 #     publishes the GitHub release with notes generated from the merged pull
-#     requests.
+#     requests;
+#   - dispatch-release (AzDO #3249) answers the repository_dispatch this
+#     repository's automerge plane emits after a Dependabot merge, refreshing
+#     the same release PR under the release-custody environment (a dispatch
+#     can never mint a tag).
 name: Release
 
 on:
@@ -41,9 +46,10 @@ concurrency:
 
 jobs:
   release:
-    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@3f4c87ea10450770a9c0e774ba87d952af783396 # v0.0.0-kit (kit main @ 3f4c87e, AzDO #2962; bump the pin and the kit-ref input together)
-    # The called workflow's nested jobs (release-pr, tag-release) each request
-    # contents: read, and a reusable-workflow caller's job must grant what its
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@aa569ce1a3b38981f86125c9cb88161c78a09253 # v0.0.0-kit (kit main @ aa569ce, AzDO #2962; bump the pin and the kit-ref input together)
+    # The called workflow's three nested jobs (release-pr, tag-release,
+    # dispatch-release) each request contents: read, and a reusable-workflow
+    # caller's job must grant what its nested jobs request
     # nested jobs request - without this the job inherits the workflow-level
     # permissions: {} and every push startup-fails. The grant is
     # exactly-sufficient: read-only, matching the nested requests; the arms'
@@ -51,7 +57,7 @@ jobs:
     permissions:
       contents: read
     with:
-      kit-ref: 3f4c87ea10450770a9c0e774ba87d952af783396 # the same SHA the uses: line above pins
+      kit-ref: aa569ce1a3b38981f86125c9cb88161c78a09253 # the same SHA the uses: line above pins
       tag-prefix: v
       branch-prefix: release/
       base-branch: main

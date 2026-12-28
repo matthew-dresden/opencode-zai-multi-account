@@ -1,0 +1,95 @@
+name: Release Dispatch Listener
+
+# The post-Dependabot-merge release path (AzDO #3249). The Dependabot
+# auto-merge plane merges pull requests with the repository's GITHUB_TOKEN,
+# and a GITHUB_TOKEN-caused merge fires no push workflow (GitHub's recursion
+# rule; repository_dispatch and workflow_dispatch are the documented
+# exceptions) - so the automerge workflow emits a repository_dispatch when a
+# Dependabot pull request lands, and this listener invokes the release kit's
+# release workflow at the pinned sha, restating the pin as the required
+# kit-ref input (the caller shape test pins the equality, the same
+# discipline as the release.yml caller).
+#
+# Live path: the pin below is kit main
+# aa569ce1a3b38981f86125c9cb88161c78a09253 (the squash of kit PR #22, whose
+# dispatch-release arm answers repository_dispatch under the release-custody
+# environment), so a release-merge dispatch wakes the kit's dispatch arm for
+# real. That environment is provisioned on this repository with the App id
+# and private key, so the mint resolves and arms. What remains open is the
+# custody approval layer - the environment's protection rules, an owner act
+# outside this repository's files, intentionally un-armed: approvals are a
+# repository-settings act reserved to the owner.
+#
+# Custody (the #269 pattern): the App credentials on this path live only in
+# the release-custody environment. GitHub's reusable-workflow contract puts
+# the environment on the job in the reusable workflow - a caller's call job
+# cannot declare one - so this workflow's custody reference is the gate job's
+# environment declaration, and the kit's dispatch arm (environment:
+# release-custody) resolves the same environment's secrets from the
+# by-name pass-through below: an environment secret shadows the
+# repository-level pair inside the environment-declared job. The
+# release-custody environment is provisioned on this repository with the App
+# id and private key; the dispatch path's mint resolves and arms. The
+# custody approval layer (environment protection rules) is intentionally
+# un-armed - the environment scopes the secrets, approvals are a
+# repository-settings act reserved to the owner.
+#
+# The payload is free text from anyone with write access (repository_dispatch
+# sends need contents: write), so it carries no authority: the commit-title
+# only feeds the kit's release-commit parse as a non-release title, the tag
+# arm has no dispatch path, and the release PR refresh decides no-op by
+# main's content (the kit refuses before posting).
+#
+# Triggers: repository_dispatch alone, and only the release-merge event type
+# the automerge workflow emits - there is deliberately no push or
+# workflow_dispatch trigger, so the App-credential release path has exactly
+# one entry. Fail-closed: the gate job refuses a payload without the
+# commit-title before the kit is invoked.
+
+on:
+  repository_dispatch:
+    types: [release-merge]
+
+permissions: {}
+
+concurrency:
+  group: release-dispatch-listener
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    environment: release-custody
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Validate the dispatch payload (fail fast, before the kit is invoked)
+        shell: bash
+        env:
+          COMMIT_TITLE: ${{ github.event.client_payload.commit-title }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COMMIT_TITLE}" ]; then
+            echo "release-dispatch-listener: typed refusal - the release-merge dispatch carries no client_payload.commit-title" >&2
+            exit 1
+          fi
+          echo "release-dispatch-listener: dispatch accepted (the kit decides release work from main's content)"
+
+  release:
+    needs: [gate]
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@aa569ce1a3b38981f86125c9cb88161c78a09253 # v0.0.0-kit (kit main @ aa569ce, AzDO #3249; bump the pin and the kit-ref input together)
+    # The called workflow's three nested jobs (release-pr, tag-release,
+    # dispatch-release) each request contents: read, and a reusable-workflow
+    # caller's job must grant what its nested jobs request (the nesting
+    # rule). The grant is exactly-sufficient read-only: the arms' writes
+    # ride the release bot's App token minted inside the kit, under the
+    # release-custody environment on the dispatch path.
+    permissions:
+      contents: read
+    with:
+      kit-ref: aa569ce1a3b38981f86125c9cb88161c78a09253 # the same SHA the uses: line above pins
+      tag-prefix: v
+      branch-prefix: release/
+      base-branch: main
+    secrets:
+      app-id: ${{ secrets.GH_APP_ID }}
+      app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
