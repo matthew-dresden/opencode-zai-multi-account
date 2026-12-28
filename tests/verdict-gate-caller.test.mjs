@@ -43,15 +43,15 @@ const text = readFileSync(callerPath, "utf8")
 const KIT_REPO = "matthew-dresden/opencode-release-kit"
 const ACTION_PATH = "actions/verdict-gate"
 // The manifest expectation: the kit's merged main (the squash of kit PR
-// #19, landed 2026.12.21; its actions/verdict-gate is byte-identical to
+// #19, landed 2026.12.28; its actions/verdict-gate is byte-identical to
 // the squash of kit PR #17, the never-skip gate) - the pin the fleet
 // bump mandates. A
 // workflow pin that drifts from this literal fails the binding assert
 // below, and bumping this constant without moving the workflow (or vice
 // versa) fails it too.
-const EXPECTED_KIT_PIN = "3f4c87ea10450770a9c0e774ba87d952af783396"
+const EXPECTED_KIT_PIN = "aa569ce1a3b38981f86125c9cb88161c78a09253"
 const USES = new RegExp(
-  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]21$`,
+  `^        uses: ${KIT_REPO.replace("/", "\\/")}/${ACTION_PATH}@([0-9a-f]{40}) # 2026[.]12[.]28$`,
   "m",
 )
 const DECLARED_INPUTS = ["repo", "pr-number", "marker", "writer", "required-checks", "token"]

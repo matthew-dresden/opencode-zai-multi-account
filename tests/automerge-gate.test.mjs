@@ -519,8 +519,8 @@ describe("the Dependabot Auto-merge workflow rides pull_request behind the depen
     assert.doesNotMatch(code(), /pull_request_target/)
   })
 
-  test("triggers on pull_request with the original types", () => {
-    assert.match(code(), /^ {2}pull_request:\n {4}types: \[opened, reopened, ready_for_review, synchronize\]$/m)
+  test("triggers on pull_request with the original types plus closed (the post-merge release emission, AzDO #3249)", () => {
+    assert.match(code(), /^ {2}pull_request:\n {4}types: \[opened, reopened, ready_for_review, synchronize, closed\]$/m)
   })
 
   test("is a no-op unless the pull request's author is dependabot[bot] (unforgeable author identity)", () => {

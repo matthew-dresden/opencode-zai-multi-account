@@ -23,7 +23,7 @@ name: Dependabot Auto-merge
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [opened, reopened, ready_for_review, synchronize, closed]
 
 permissions:
   contents: write
@@ -33,7 +33,8 @@ jobs:
   dependabot-auto-merge:
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.draft == false
+      github.event.pull_request.draft == false &&
+      github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Check auto-merge state
@@ -56,3 +57,60 @@ jobs:
           gh pr merge --auto --squash --delete-branch
           --repo '${{ github.repository }}'
           '${{ github.event.pull_request.number }}'
+  emit-release-dispatch:
+    # The post-Dependabot-merge release trigger (AzDO #3249): when a
+    # Dependabot pull request lands, the release kit's dispatch listener is
+    # invoked through a repository_dispatch. The emission is the recursion
+    # rule's documented exception: an event created with the GITHUB_TOKEN
+    # fires no push workflow, but a repository_dispatch always starts runs -
+    # exactly the bridge the dispatch path needs. The author gate is
+    # unforgeable (the pull request author is always dependabot[bot]); the
+    # merger check accepts only the automation mergers. The empty-merger arm
+    # records the automation signature observed on the pulls LIST API
+    # surface (GET /pulls reports merged_by: null on every fleet merge);
+    # the pull_request closed EVENT surface this guard actually reads may
+    # resolve the same merges to a named actor, so the clause list is
+    # defended on both surfaces: dependabot[bot] (Dependabot's own merges),
+    # the GITHUB_TOKEN actor (github-actions[bot]) and the declared release
+    # bot (vars.RELEASE_BOT_LOGIN, set on this repository) cover the named
+    # automation actors, and which surface a real Dependabot auto-merge
+    # event reports is a flagged open question for the live proof. A
+    # human's manual merge never emits. The closed run executes the merged
+    # tree's copy of this workflow - the same residual the pull_request
+    # trigger already carries - and .github/ changes route through
+    # CODEOWNERS review. The payload is free text by the time it reaches the
+    # listener, so it carries no authority there: the listener's gate
+    # refuses a payload without commit-title and the kit's dispatch arm can
+    # never tag.
+    runs-on: ubuntu-latest
+    # Exactly the dispatch POST's requirement: the job-level block replaces
+    # the inherited set, so the inherited pull-requests: write never reaches
+    # this job.
+    permissions:
+      contents: write
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      (
+        github.event.pull_request.merged_by.login == '' ||
+        github.event.pull_request.merged_by.login == 'dependabot[bot]' ||
+        github.event.pull_request.merged_by.login == 'github-actions[bot]' ||
+        github.event.pull_request.merged_by.login == vars.RELEASE_BOT_LOGIN
+      )
+    steps:
+      - name: Emit the release-merge dispatch (the recursion rule's repository_dispatch exception)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/dispatches" \
+            -f event_type=release-merge \
+            -f "client_payload[commit-title]=${PR_TITLE}" \
+            -f "client_payload[merged-sha]=${MERGE_SHA}" \
+            -f "client_payload[pr-number]=${PR_NUMBER}"
+          echo "dependabot-auto-merge: release-merge dispatch emitted for pull request #${PR_NUMBER}"
