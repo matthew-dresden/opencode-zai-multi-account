@@ -112,10 +112,12 @@ describe("the automerge plane's release emission (the dispatch emitter)", () => 
     const emissionJob = automerge.slice(automerge.indexOf("  emit-release-dispatch:"))
     assert.match(emissionJob, /github\.event\.pull_request\.merged == true/)
     assert.match(emissionJob, /github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'/)
-    // The observed fleet merges are performed by GitHub's auto-merge system
-    // with no user at all (merged_by resolves empty); dependabot[bot], the
-    // GITHUB_TOKEN actor and the declared release bot cover the automation
-    // mergers. A human's manual merge never emits.
+    // The empty-merger automation signature was observed on the pulls LIST
+    // API surface; this guard reads the pull_request closed EVENT surface,
+    // which may resolve the same merges to a named actor - dependabot[bot],
+    // the GITHUB_TOKEN actor and the declared release bot cover the named
+    // automation actors, and the live proof settles which surface the event
+    // reports. A human's manual merge never emits.
     assert.match(emissionJob, /merged_by\.login == ''/)
     assert.match(emissionJob, /merged_by\.login == 'dependabot\[bot\]'/)
     assert.match(emissionJob, /merged_by\.login == 'github-actions\[bot\]'/)

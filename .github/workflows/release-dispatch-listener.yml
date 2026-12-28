@@ -14,10 +14,11 @@ name: Release Dispatch Listener
 # aa569ce1a3b38981f86125c9cb88161c78a09253 (the squash of kit PR #22, whose
 # dispatch-release arm answers repository_dispatch under the release-custody
 # environment), so a release-merge dispatch wakes the kit's dispatch arm for
-# real. What still gates a completed release is that environment's
-# provisioning - its protection rules and its SSM-brokered App-credential
-# values, an owner act outside this repository's files; until it lands the
-# kit's mint fails closed and the dispatch release is loud, not silent.
+# real. That environment is provisioned on this repository with the App id
+# and private key, so the mint resolves and arms. What remains open is the
+# custody approval layer - the environment's protection rules, an owner act
+# outside this repository's files, intentionally un-armed: approvals are a
+# repository-settings act reserved to the owner.
 #
 # Custody (the #269 pattern): the App credentials on this path live only in
 # the release-custody environment. GitHub's reusable-workflow contract puts
