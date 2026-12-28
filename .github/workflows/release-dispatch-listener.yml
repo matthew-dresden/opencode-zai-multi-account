@@ -26,10 +26,12 @@ name: Release Dispatch Listener
 # environment declaration, and the kit's dispatch arm (environment:
 # release-custody) resolves the same environment's secrets from the
 # by-name pass-through below: an environment secret shadows the
-# repository-level pair inside the environment-declared job. The environment
-# itself - its protection rules and its secret values, SSM-brokered - is
-# provisioned by the repository owner; until then the kit's mint fails
-# closed and the dispatch release is loud, not silent.
+# repository-level pair inside the environment-declared job. The
+# release-custody environment is provisioned on this repository with the App
+# id and private key; the dispatch path's mint resolves and arms. The
+# custody approval layer (environment protection rules) is intentionally
+# un-armed - the environment scopes the secrets, approvals are a
+# repository-settings act reserved to the owner.
 #
 # The payload is free text from anyone with write access (repository_dispatch
 # sends need contents: write), so it carries no authority: the commit-title
@@ -74,11 +76,12 @@ jobs:
   release:
     needs: [gate]
     uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@aa569ce1a3b38981f86125c9cb88161c78a09253 # v0.0.0-kit (kit main @ aa569ce, AzDO #3249; bump the pin and the kit-ref input together)
-    # The called workflow's nested jobs each request contents: read, and a
-    # reusable-workflow caller's job must grant what its nested jobs request
-    # (the nesting rule). The grant is exactly-sufficient read-only: the
-    # arms' writes ride the release bot's App token minted inside the kit,
-    # under the release-custody environment on the dispatch path.
+    # The called workflow's three nested jobs (release-pr, tag-release,
+    # dispatch-release) each request contents: read, and a reusable-workflow
+    # caller's job must grant what its nested jobs request (the nesting
+    # rule). The grant is exactly-sufficient read-only: the arms' writes
+    # ride the release bot's App token minted inside the kit, under the
+    # release-custody environment on the dispatch path.
     permissions:
       contents: read
     with:

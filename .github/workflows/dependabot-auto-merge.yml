@@ -65,12 +65,16 @@ jobs:
     # fires no push workflow, but a repository_dispatch always starts runs -
     # exactly the bridge the dispatch path needs. The author gate is
     # unforgeable (the pull request author is always dependabot[bot]); the
-    # merger check accepts only the automation mergers - GitHub's auto-merge
-    # system performs these merges with no user at all (merged_by resolves
-    # empty on every observed fleet merge), while dependabot[bot], the
-    # GITHUB_TOKEN actor (github-actions[bot]) and the declared release bot
-    # (vars.RELEASE_BOT_LOGIN, set on this repository) cover the automation
-    # paths. A
+    # merger check accepts only the automation mergers. The empty-merger arm
+    # records the automation signature observed on the pulls LIST API
+    # surface (GET /pulls reports merged_by: null on every fleet merge);
+    # the pull_request closed EVENT surface this guard actually reads may
+    # resolve the same merges to a named actor, so the clause list is
+    # defended on both surfaces: dependabot[bot] (Dependabot's own merges),
+    # the GITHUB_TOKEN actor (github-actions[bot]) and the declared release
+    # bot (vars.RELEASE_BOT_LOGIN, set on this repository) cover the named
+    # automation actors, and which surface a real Dependabot auto-merge
+    # event reports is a flagged open question for the live proof. A
     # human's manual merge never emits. The closed run executes the merged
     # tree's copy of this workflow - the same residual the pull_request
     # trigger already carries - and .github/ changes route through
