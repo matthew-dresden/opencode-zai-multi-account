@@ -48,9 +48,13 @@ describe("the release dispatch listener (the post-Dependabot-merge release path)
   it("the gate job declares the release-custody environment (the #269 custody reference), and it is the only environment declaration", () => {
     // A reusable-workflow call job cannot declare an environment (GitHub's
     // documented contract), so the listener's custody reference lives on the
-    // gate job and the kit's dispatch arm resolves this environment's
-    // secrets by name (an environment secret shadows the repository-level
-    // pair inside the environment-declared job).
+    // gate job. The call job's by-name mapping (app-id / app-private-key)
+    // evaluates in the caller's environment-less context: the repository-
+    // level GH_APP_ID/GH_APP_PRIVATE_KEY pair feeds the kit's
+    // dispatch-release mint, the release-custody environment's copies are
+    // unread on this path (rotation targets the repo-level pair until the
+    // owner's kit-side re-plumb), and the environment stands as the
+    // custody-scoping scaffold.
     const envLines = listener.split("\n").filter((line) => /^\s*environment:/.test(line))
     assert.deepEqual(
       envLines,
