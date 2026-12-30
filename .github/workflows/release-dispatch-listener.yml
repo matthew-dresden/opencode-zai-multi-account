@@ -14,25 +14,27 @@ name: Release Dispatch Listener
 # aa569ce1a3b38981f86125c9cb88161c78a09253 (the squash of kit PR #22, whose
 # dispatch-release arm answers repository_dispatch under the release-custody
 # environment), so a release-merge dispatch wakes the kit's dispatch arm for
-# real. That environment is provisioned on this repository with the App id
-# and private key, so the mint resolves and arms. What remains open is the
-# custody approval layer - the environment's protection rules, an owner act
-# outside this repository's files, intentionally un-armed: approvals are a
-# repository-settings act reserved to the owner.
+# real. The dispatch path's mint resolves the repository-level
+# GH_APP_ID/GH_APP_PRIVATE_KEY pair - the by-name mapping (app-id /
+# app-private-key) evaluates in the caller's environment-less call job - so
+# it arms today. The release-custody environment stands as the
+# custody-scoping scaffold for the owner's kit-side re-plumb (moving the
+# mint into the environment-scoped arm is the designed end state), and its
+# approval layer - the environment's protection rules - is intentionally
+# un-armed: approvals are a repository-settings act reserved to the owner.
 #
-# Custody (the #269 pattern): the App credentials on this path live only in
-# the release-custody environment. GitHub's reusable-workflow contract puts
-# the environment on the job in the reusable workflow - a caller's call job
-# cannot declare one - so this workflow's custody reference is the gate job's
-# environment declaration, and the kit's dispatch arm (environment:
-# release-custody) resolves the same environment's secrets from the
-# by-name pass-through below: an environment secret shadows the
-# repository-level pair inside the environment-declared job. The
-# release-custody environment is provisioned on this repository with the App
-# id and private key; the dispatch path's mint resolves and arms. The
-# custody approval layer (environment protection rules) is intentionally
-# un-armed - the environment scopes the secrets, approvals are a
-# repository-settings act reserved to the owner.
+# Custody (the #269 pattern, scaffold stage): the call job's by-name mapping
+# (app-id / app-private-key) evaluates in the caller's environment-less
+# context, so the repository-level GH_APP_ID/GH_APP_PRIVATE_KEY pair feeds
+# the kit's dispatch-release mint on this path - the release-custody
+# environment's copies are unread here, and a rotation must target the
+# repo-level pair until the re-plumb lands. The environment exists as the
+# custody-scoping scaffold: it is provisioned on this repository with the
+# App id and private key, and moving the mint into the environment-scoped
+# arm - the kit reading the environment's copies directly - is the designed
+# end state, an owner-side kit change. The custody approval layer (the
+# environment's protection rules) is intentionally un-armed: approvals are
+# a repository-settings act reserved to the owner.
 #
 # The payload is free text from anyone with write access (repository_dispatch
 # sends need contents: write), so it carries no authority: the commit-title
